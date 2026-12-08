@@ -2,10 +2,12 @@ const { safeFetch } = require('../services/ProviderOutbound');
 const BaseProvider = require('./BaseProvider');
 const { isInconclusiveResolutionError, markInconclusiveStreams } = require('../services/StreamResolutionOutcome');
 const MatchEntity = require('../domain/MatchEntity');
+const ChannelIdentityService = require('../services/ChannelIdentityService');
 const { parseTimezone } = require('../timezone');
 const { BASE_URL } = require('../config');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
+const DEFAULT_TICKET_BASE = 'https://tims-001.servehttp.com';
 
 class TimStreamsProvider extends BaseProvider {
   constructor(opts) {
@@ -19,18 +21,38 @@ class TimStreamsProvider extends BaseProvider {
     // path and payload shape are unchanged, so only the host changes here.
     this.apiUrl = 'https://tim-streams.com/api/live-upcoming';
     
+    this.channelsUrl = 'https://tim-streams.com/api/channels';
+
     this.fetchData = this.circuitBreaker.wrapSync(`${this.name}_fetch`, async () => {
       const res = await this.proxyFetch(this.apiUrl, { signal: AbortSignal.timeout(15000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.json();
     });
+
+    this.fetchChannels = this.circuitBreaker.wrapSync(`${this.name}_fetch_channels`, async () => {
+      const res = await this.proxyFetch(this.channelsUrl, { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    });
+  }
+
+  isEnabled() {
+    return process.env.TIMSTREAMS_ENABLED === 'true';
   }
 
   async getMatches() {
     const matches = [];
     try {
-      const data = await this.fetchData.fire();
-      if (!data || !Array.isArray(data.events)) return [];
+      const results = await Promise.allSettled([
+        this.fetchData.fire(),
+        this.fetchChannels.fire()
+      ]);
+
+      const eventsResult = results[0];
+      const channelsResult = results[1];
+
+      if (eventsResult.status === 'fulfilled' && eventsResult.value && Array.isArray(eventsResult.value.events)) {
+        const data = eventsResult.value;
 
       const genres = data.genres || {};
       
@@ -114,6 +136,67 @@ class TimStreamsProvider extends BaseProvider {
           }));
         }
       });
+      }
+
+      if (channelsResult.status === 'fulfilled' && channelsResult.value && Array.isArray(channelsResult.value.channels)) {
+        const chData = channelsResult.value;
+        const chGenres = chData.genres || [];
+        chData.channels.forEach((c, index) => {
+          if (!c || typeof c !== 'object' || c.vip) return;
+          const validStreams = (Array.isArray(c.streams) ? c.streams : [])
+            .filter(st => st && typeof st === 'object' && !st.vip && typeof st.url === 'string' && st.url.trim());
+          if (validStreams.length === 0) return;
+
+          let genreName = 'Live TV';
+          if (Array.isArray(chGenres)) {
+            const g = chGenres.find(x => x && x.id === c.genre);
+            if (g && g.name) genreName = g.name;
+          } else if (typeof c.genre === 'string') {
+            genreName = c.genre;
+          }
+
+          const rawTitle = typeof c.name === 'string' && c.name.trim() ? c.name.trim() : `Channel ${index}`;
+          const ident = ChannelIdentityService.parseChannel(rawTitle, { group: genreName });
+          const canonicalTitle = ident.canonicalTitle || rawTitle;
+          const slug = (c.url || rawTitle).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+          const sources = validStreams.map(st => ({
+            source: 'timstreams',
+            id: Buffer.from(st.url).toString('hex'),
+            name: rawTitle,
+            channelName: rawTitle,
+            canonicalChannel: canonicalTitle,
+            country: ident.country || '',
+            countryCode: ident.countryCode || (c.flag ? String(c.flag).toUpperCase() : ''),
+            countryFlag: ident.countryFlag || '',
+            language: ident.language || '',
+            resolution: ident.resolution || 'HD',
+            url: st.url,
+            type: 'channel'
+          }));
+
+          const entity = new MatchEntity({
+            id: `ts_ch_${c.url || slug}`,
+            title: canonicalTitle,
+            baseTitle: canonicalTitle,
+            category: 'networks',
+            date: '0',
+            popular: '1',
+            league: genreName,
+            logo: c.logo || undefined,
+            thumbnail_url: c.logo || undefined,
+            sources: sources
+          });
+
+          entity.channelIdentityKey = ident.identityKey;
+          entity.channelNumber = ident.channelNumber;
+          entity.canonicalTitle = canonicalTitle;
+          entity.isChannel = true;
+          entity.is247 = true;
+
+          matches.push(entity);
+        });
+      }
     } catch (error) {
       console.error(`[${this.name}] Error fetching matches:`, error.stack);
     }
@@ -158,13 +241,52 @@ class TimStreamsProvider extends BaseProvider {
   }
 
   /**
+   * Read `<meta name="..." content="...">` regardless of attribute order.
+   */
+  _extractMetaContent(html, name) {
+    if (typeof html !== 'string' || !name) return '';
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m1 = html.match(new RegExp(`<meta\\b[^>]*\\bname\\s*=\\s*["']${escaped}["'][^>]*\\bcontent\\s*=\\s*["']([^"']+)["']`, 'i'));
+    if (m1) return m1[1].trim();
+    const m2 = html.match(new RegExp(`<meta\\b[^>]*\\bcontent\\s*=\\s*["']([^"']+)["'][^>]*\\bname\\s*=\\s*["']${escaped}["']`, 'i'));
+    return m2 ? m2[1].trim() : '';
+  }
+
+  /**
+   * Fetch and XOR-decrypt a TimStreams `/p/<token>` ticket response into an m3u8 URL.
+   */
+  async _fetchAndDecryptToken(tokenUrl, embedUrl) {
+    const tokenRes = await this.proxyFetch(tokenUrl, {
+      headers: {
+        'Referer': embedUrl,
+        'Origin': new URL(embedUrl).origin,
+        'User-Agent': UA
+      },
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!tokenRes.ok) return null;
+    const buf = Buffer.from(await tokenRes.arrayBuffer());
+    if (buf.length <= 1) return null;
+
+    const tk = tokenUrl.substring(tokenUrl.lastIndexOf('/') + 1);
+    if (!tk) return null;
+    const s = buf[0];
+    let decrypted = '';
+    for (let i = 1; i < buf.length; i++) {
+      decrypted += String.fromCharCode(buf[i] ^ tk.charCodeAt((i - 1) % tk.length) ^ ((s + i - 1) & 255));
+    }
+    const mMatch = decrypted.match(/https?:\/\/[^\x22\x27<>\s]+\.m3u8[^\x22\x27<>\s]*/);
+    return mMatch ? mMatch[0] : null;
+  }
+
+  /**
    * Extract the signed m3u8 URL from a TimStreams embed page natively.
    */
   async extractM3u8(embedUrl) {
     try {
       const res = await this.proxyFetch(embedUrl, {
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36',
+          'User-Agent': UA,
           'Referer': 'https://tim-streams.com/'
         },
         signal: AbortSignal.timeout(10000)
@@ -173,40 +295,26 @@ class TimStreamsProvider extends BaseProvider {
       if (!res.ok) return null;
       const html = await res.text();
 
-      const decoded = this.decodeObfuscatedScript(html);
-      if (!decoded) return null;
-
       let m3u8Url = null;
-      const urlMatch = decoded.match(/https?:\/\/[^\x22\x27<>\s]+\.m3u8[^\x22\x27<>\s]*/);
-      if (urlMatch) {
-        m3u8Url = urlMatch[0];
-      } else {
-        const loadMatch = decoded.match(/loadStreamUrl\s*\(\s*["']([^"']+)["']/);
-        if (loadMatch) {
-          const tokenUrl = loadMatch[1];
-          const tokenRes = await this.proxyFetch(tokenUrl, {
-            headers: {
-              'Referer': embedUrl,
-              'Origin': new URL(embedUrl).origin,
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36'
-            },
-            signal: AbortSignal.timeout(10000)
-          });
-          if (tokenRes.ok) {
-            const buf = Buffer.from(await tokenRes.arrayBuffer());
-            if (buf.length > 1) {
-              const tk = tokenUrl.substring(tokenUrl.lastIndexOf('/') + 1);
-              const s = buf[0];
-              let decrypted = '';
-              for (let i = 1; i < buf.length; i++) {
-                decrypted += String.fromCharCode(buf[i] ^ tk.charCodeAt((i - 1) % tk.length) ^ ((s + i - 1) & 255));
-              }
-              const mMatch = decrypted.match(/https?:\/\/[^\x22\x27<>\s]+\.m3u8[^\x22\x27<>\s]*/);
-              if (mMatch) {
-                m3u8Url = mMatch[0];
-              }
-            }
+      const decoded = this.decodeObfuscatedScript(html);
+      if (decoded) {
+        const urlMatch = decoded.match(/https?:\/\/[^\x22\x27<>\s]+\.m3u8[^\x22\x27<>\s]*/);
+        if (urlMatch) {
+          m3u8Url = urlMatch[0];
+        } else {
+          const loadMatch = decoded.match(/loadStreamUrl\s*\(\s*["']([^"']+)["']/);
+          if (loadMatch) {
+            m3u8Url = await this._fetchAndDecryptToken(loadMatch[1], embedUrl);
           }
+        }
+      } else {
+        // Current embed pages (e.g. shoewiki.click) pass the ticket via <meta name="tu">
+        // or <meta name="tk"> instead of an inline XOR-obfuscated script block.
+        const tu = this._extractMetaContent(html, 'tu');
+        const tk = this._extractMetaContent(html, 'tk');
+        const tokenUrl = tu || (tk ? `${DEFAULT_TICKET_BASE}/p/${tk}` : '');
+        if (tokenUrl) {
+          m3u8Url = await this._fetchAndDecryptToken(tokenUrl, embedUrl);
         }
       }
 
@@ -242,14 +350,22 @@ class TimStreamsProvider extends BaseProvider {
       const srcUrl = typeof srcObj.url === 'string' ? srcObj.url
         : (typeof srcObj.embedUrl === 'string' ? srcObj.embedUrl : '');
       if (/^https?:\/\//i.test(srcUrl)) {
-        embeds = [{ name: srcChannel || 'Stream', channel: srcChannel, url: srcUrl }];
+        embeds = [{ name: srcChannel || 'Stream', channel: srcChannel, url: srcUrl, type: srcObj.type }];
       }
 
       if (embeds.length === 0) {
         try {
           const decoded = Buffer.from(sourceId, 'hex').toString('utf-8');
           if (decoded.startsWith('http')) {
-            embeds = [{ name: 'Stream', channel: srcChannel, url: decoded }];
+            const isNetworks = matchCategory === 'networks';
+            const fallbackLabel = isNetworks && matchTitle ? matchTitle : 'Stream';
+            const fallbackChannel = srcChannel || (isNetworks && matchTitle ? matchTitle : '');
+            embeds = [{
+              name: fallbackLabel,
+              channel: fallbackChannel,
+              url: decoded,
+              type: isNetworks ? 'channel' : srcObj.type
+            }];
           }
         } catch (e) {}
       }
@@ -275,7 +391,7 @@ class TimStreamsProvider extends BaseProvider {
 
       // Each feed is an independent embed -> m3u8 -> quality chain. Running them
       // together keeps the added probe cost at one probe, not one per feed.
-      const perEmbed = await Promise.allSettled(embeds.map(embed => this.buildRowsForEmbed(embed, rowTitle)));
+      const perEmbed = await Promise.allSettled(embeds.map(embed => this.buildRowsForEmbed(embed, rowTitle, matchCategory)));
       let inconclusive = null;
       for (const result of perEmbed) {
         if (result.status === 'fulfilled') {
@@ -302,10 +418,11 @@ class TimStreamsProvider extends BaseProvider {
   /**
    * One embed URL -> the player rows for that feed (direct + web fallback).
    */
-  async buildRowsForEmbed(embed, matchTitle) {
+  async buildRowsForEmbed(embed, matchTitle, matchCategory = '') {
     const StreamEntity = require('../domain/StreamEntity');
     const rows = [];
     const channel = this.formatChannelLabel(embed.channel || embed.name);
+    const isChannelCard = matchCategory === 'networks' || embed.type === 'channel' || (Boolean(channel) && Boolean(matchTitle) && channel.toLowerCase() === matchTitle.toLowerCase());
 
     let referer = '';
     try { referer = new URL(embed.url).origin; } catch (e) { referer = ''; }
@@ -324,9 +441,9 @@ class TimStreamsProvider extends BaseProvider {
 
       rows.push(new StreamEntity({
         name: 'TimStreams',
-        // The parenthesised channel is what streams.js lifts into the row label
-        // (same shape Leaf uses). Without it the row showed no broadcaster at all.
-        title: channel ? `(${channel}) ${matchTitle}` : `TimStreams ${matchTitle}`,
+        // The parenthesised channel is what streams.js lifts into the row label.
+        // Without it the row showed no broadcaster at all.
+        title: isChannelCard ? (channel ? `(${channel})` : 'TimStreams') : (channel ? `(${channel}) ${matchTitle}` : `TimStreams ${matchTitle}`),
         url: proxyUrl,
         channelName: channel || undefined,
         canonicalChannel: channel || undefined,

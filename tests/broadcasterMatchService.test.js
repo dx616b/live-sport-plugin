@@ -149,6 +149,29 @@ describe('MatchAggregator Broadcaster Fixture Enrichment', () => {
     expect(channelNames).not.toContain('CANAL SPORT');
   });
 
+  test('injects up to 6 Vavoo broadcast feeds per match when multiple broadcasters match', () => {
+    const liveMatch = {
+      id: 'dlv_multichannel_test',
+      title: 'El Clasico',
+      category: 'football',
+      sources: [
+        { source: 'daddylive', id: '1', channelName: 'Sky Sports Premier League' },
+        { source: 'daddylive', id: '2', channelName: 'TNT Sports 1' },
+        { source: 'daddylive', id: '3', channelName: 'TNT Sports 2' },
+        { source: 'daddylive', id: '4', channelName: 'Canal+ Live 3 France' },
+        { source: 'daddylive', id: '5', channelName: 'Canal+ Extra 2 Poland' },
+        { source: 'daddylive', id: '6', channelName: 'DAZN 1 Spain' },
+        { source: 'daddylive', id: '7', channelName: 'beIN Sports 1 France' },
+        { source: 'daddylive', id: '8', channelName: 'Sport TV 1 Portugal' }
+      ]
+    };
+
+    aggregator._enrichMatchesWithBroadcasters([liveMatch]);
+
+    const vavooSources = liveMatch.sources.filter(s => s.source === 'vavoo');
+    expect(vavooSources.length).toBe(6);
+  });
+
   test('does not enrich 24/7 channels or VOD replays', () => {
     const channelMatch = {
       id: 'vavoo_ch_123',
@@ -191,7 +214,7 @@ describe('MatchAggregator Broadcaster Fixture Enrichment', () => {
 });
 
 describe('Stream Source Priority Integration', () => {
-  test('selectSources ranks DaddyLive at priority 1 ahead of Vavoo and secondary sources', () => {
+  test('selectSources ranks timstreams (P2) > DaddyLive (P5) > Vavoo (P6) > secondary sources', () => {
     const sources = [
       { source: 'streamsports99', id: '3' },
       { source: 'daddylive', id: '2' },
@@ -200,9 +223,9 @@ describe('Stream Source Priority Integration', () => {
     ];
 
     const selected = selectSources(sources, null);
-    expect(selected[0].source).toBe('daddylive');
-    expect(selected[1].source).toBe('vavoo');
-    expect(selected[2].source).toBe('streamsports99');
-    expect(selected[3].source).toBe('timstreams');
+    expect(selected[0].source).toBe('timstreams');
+    expect(selected[1].source).toBe('daddylive');
+    expect(selected[2].source).toBe('vavoo');
+    expect(selected[3].source).toBe('streamsports99');
   });
 });

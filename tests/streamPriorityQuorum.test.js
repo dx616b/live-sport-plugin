@@ -9,7 +9,7 @@ const container = require('../src/container');
 const { handleStream } = require('../src/streams');
 const StreamResolveCache = require('../src/services/StreamResolveCache');
 
-const feed = id => ({ url: `https://cdn.fixture.test/${id}.mp4`, title: `Feed ${id}`, _source: 'daddylive' });
+const feed = id => ({ url: `https://cdn.fixture.test/${id}.mp4`, title: `Feed ${id}`, _source: 'scorezone' });
 function deferred() {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
@@ -41,7 +41,7 @@ describe('verified Priority-1 quorum response window', () => {
       title: 'Fixture A vs Fixture B',
       category: channel ? 'networks' : 'football',
       sources: ['a', 'b', 'c', 'd'].map(id => ({
-        source: channel && id === 'd' ? 'vavoo' : 'daddylive', id
+        source: channel && id === 'd' ? 'vavoo' : 'scorezone', id
       }))
     };
     const controls = Object.fromEntries(['a', 'b', 'c', 'd'].map(id => [id, deferred()]));
@@ -61,7 +61,7 @@ describe('verified Priority-1 quorum response window', () => {
   }
 
   function cachedFixture(rows, { ttl = {}, sources, match: extra = {} } = {}) {
-    const list = sources || ['a', 'b', 'c', 'd'].map(id => ({ source: 'daddylive', id }));
+    const list = sources || ['a', 'b', 'c', 'd'].map(id => ({ source: 'scorezone', id }));
     const match = { id: 'cached_quorum', title: 'Fixture A vs Fixture B', category: 'football', sources: list, ...extra };
     const controls = Object.fromEntries(list.map(src => [src.id, deferred()]));
     const cache = new StreamResolveCache({ sharedResolver: {
@@ -75,7 +75,7 @@ describe('verified Priority-1 quorum response window', () => {
     container.resolve.mockImplementation(name => ({
       cacheService: { findMatch: () => match }, streamResolveCache: cache,
       streamScorer: { calculateScore: () => 1 }, m3u8Parser: null,
-      daddyLiveProvider: provider, timStreamsProvider: provider
+      daddyLiveProvider: provider, timStreamsProvider: provider, scorezoneProvider: provider
     })[name]);
     return { id: `nuvio_sport_${match.id}`, match, controls, cache, provider };
   }
@@ -130,10 +130,10 @@ describe('verified Priority-1 quorum response window', () => {
   test('duplicate rows with the same cache key never count as three working sources', async () => {
     const { id, match } = fixture({ warm: ['a'], ready: ['a'] });
     match.sources = [
-      { source: 'daddylive', id: 'a' },
-      { source: 'daddylive', id: 'a' },
-      { source: 'daddylive', id: 'a' },
-      { source: 'daddylive', id: 'd' }
+      { source: 'scorezone', id: 'a' },
+      { source: 'scorezone', id: 'a' },
+      { source: 'scorezone', id: 'a' },
+      { source: 'scorezone', id: 'd' }
     ];
     let response;
     handleStream('tv', id).then(value => { response = value; });
@@ -164,7 +164,7 @@ describe('verified Priority-1 quorum response window', () => {
     controls.d.resolve([feed('d')]);
     await jest.advanceTimersByTimeAsync(0);
     expect((await pending).streams.map(row => row.url)).toEqual(['https://cdn.fixture.test/d.mp4']);
-    expect(cache.get('daddylive:cached_quorum:a')[0].externalUrl).toContain('/watch?');
+    expect(cache.get('scorezone:cached_quorum:a')[0].externalUrl).toContain('/watch?');
   });
 
   test('a cache entry expiring between has and getOrCreate cannot bypass the hard deadline', async () => {
@@ -179,11 +179,11 @@ describe('verified Priority-1 quorum response window', () => {
     await jest.advanceTimersByTimeAsync(200);
     expect(response).toBeDefined();
     expect(response.streams).toHaveLength(3);
-    expect(cache.inFlight.has('daddylive:cached_quorum:d')).toBe(true);
+    expect(cache.inFlight.has('scorezone:cached_quorum:d')).toBe(true);
     controls.d.resolve([feed('new-d')]);
     await jest.advanceTimersByTimeAsync(0);
     expect((await pending).streams).toHaveLength(3);
-    expect(cache.get('daddylive:cached_quorum:d')[0].url).toBe('https://cdn.fixture.test/new-d.mp4');
+    expect(cache.get('scorezone:cached_quorum:d')[0].url).toBe('https://cdn.fixture.test/new-d.mp4');
     get.mockRestore();
   });
 
@@ -217,7 +217,7 @@ describe('verified Priority-1 quorum response window', () => {
   });
 
   test('cached YouTube feeds remain eligible even when web streams are disabled', async () => {
-    const youtube = id => ({ title: id, ytId: id.repeat(11), _source: 'daddylive' });
+    const youtube = id => ({ title: id, ytId: id.repeat(11), _source: 'scorezone' });
     const { id, controls } = cachedFixture({ a: youtube('a'), b: youtube('b'), c: youtube('c') });
     let response;
     const pending = handleStream('tv', id, { webStreams: 'disabled' }).then(value => { response = value; return value; });
@@ -231,7 +231,7 @@ describe('verified Priority-1 quorum response window', () => {
 
   test('team-channel rows withheld before kickoff do not certify a direct quorum', async () => {
     const web = { title: 'Fixture player', externalUrl: '/watch?url=https%3A%2F%2Fplayer.fixture.test%2Flive' };
-    const sources = ['a', 'b', 'c', 'd', 'e'].map(id => ({ source: 'daddylive', id }));
+    const sources = ['a', 'b', 'c', 'd', 'e'].map(id => ({ source: 'scorezone', id }));
     const { id, controls } = cachedFixture({
       a: { ...feed('team-a'), title: 'MLB | Team A' },
       b: { ...feed('team-b'), title: 'MLB | Team B' },
@@ -248,7 +248,7 @@ describe('verified Priority-1 quorum response window', () => {
 
   test('hidden settled priority web options do not cut off a pending secondary direct', async () => {
     const web = id => ({ title: id, externalUrl: `/watch?url=https%3A%2F%2Fplayer.fixture.test%2F${id}` });
-    const sources = ['a', 'b', 'c'].map(id => ({ source: 'daddylive', id })).concat({ source: 'timstreams', id: 'd' });
+    const sources = ['a', 'b', 'c'].map(id => ({ source: 'scorezone', id })).concat({ source: 'timstreams', id: 'd' });
     const { id, controls } = cachedFixture({ a: web('a'), b: web('b'), c: web('c') }, { sources });
     let response;
     const pending = handleStream('tv', id, { webStreams: 'disabled' }).then(value => { response = value; return value; });
@@ -261,7 +261,7 @@ describe('verified Priority-1 quorum response window', () => {
 
   test('cached web-only priority sources retain the soft window for an arriving secondary direct', async () => {
     const web = id => ({ title: id, externalUrl: `/watch?url=https%3A%2F%2Fplayer.fixture.test%2F${id}` });
-    const sources = ['a', 'b', 'c'].map(id => ({ source: 'daddylive', id })).concat({ source: 'timstreams', id: 'd' });
+    const sources = ['a', 'b', 'c'].map(id => ({ source: 'scorezone', id })).concat({ source: 'timstreams', id: 'd' });
     const { id, controls } = cachedFixture({ a: web('a'), b: web('b'), c: web('c') }, { sources });
     let response;
     const pending = handleStream('tv', id).then(value => { response = value; return value; });
@@ -271,5 +271,98 @@ describe('verified Priority-1 quorum response window', () => {
     controls.d.resolve([feed('secondary')]);
     await jest.advanceTimersByTimeAsync(0);
     expect((await pending).streams.map(row => row.url)).toEqual(['https://cdn.fixture.test/secondary.mp4']);
+  });
+
+  test('Spanish-only keeps Spanish and unknown streams and prevents excluded English direct from hiding Spanish web fallback', async () => {
+    const sources = [
+      { source: 'scorezone', id: 'en' },
+      { source: 'scorezone', id: 'es' },
+    ];
+    const { id } = cachedFixture({
+      en: { ...feed('en'), language: 'English', title: 'English Direct' },
+      es: { title: 'Spanish Web', externalUrl: '/watch?url=https%3A%2F%2Fplayer.fixture.test%2Fes-web', language: 'Spanish' },
+    }, { sources });
+
+    const result = await handleStream('tv', id, { liveLanguages: 'Spanish', languageFilter: 'only' });
+    const urls = result.streams.map(s => s.url || s.externalUrl);
+    expect(urls).toEqual([
+      expect.stringContaining('player.fixture.test%2Fes-web'),
+    ]);
+
+    const mixedSources = [
+      { source: 'scorezone', id: 'en' },
+      { source: 'scorezone', id: 'es' },
+      { source: 'scorezone', id: 'unk' },
+    ];
+    const mixed = cachedFixture({
+      en: { ...feed('en'), language: 'English', title: 'English Direct' },
+      es: { ...feed('es'), language: 'Spanish', title: 'Spanish Direct' },
+      unk: { ...feed('unk'), title: 'Unlabeled Feed' },
+    }, { sources: mixedSources });
+    const mixedResult = await handleStream('tv', mixed.id, { liveLanguages: 'Spanish', languageFilter: 'only' });
+    expect(mixedResult.streams.map(s => s.url)).toEqual([
+      'https://cdn.fixture.test/es.mp4',
+      'https://cdn.fixture.test/unk.mp4',
+    ]);
+  });
+
+  test('faster excluded English results do not satisfy readiness while an eligible Spanish stream is pending', async () => {
+    const sources = ['a', 'b', 'c', 'd'].map(id => ({ source: 'scorezone', id }));
+    const { id, controls } = cachedFixture({
+      a: { ...feed('a'), language: 'English' },
+      b: { ...feed('b'), language: 'English' },
+      c: { ...feed('c'), language: 'English' },
+    }, { sources });
+
+    let response;
+    const pending = handleStream('tv', id, { liveLanguages: 'Spanish', languageFilter: 'only' }).then(v => { response = v; return v; });
+    await jest.advanceTimersByTimeAsync(110);
+    expect(response).toBeUndefined();
+    controls.d.resolve([{ ...feed('d-es'), language: 'Spanish' }]);
+    await jest.advanceTimersByTimeAsync(0);
+    const settled = await pending;
+    expect(settled.streams.map(s => s.url)).toEqual(['https://cdn.fixture.test/d-es.mp4']);
+  });
+
+  test('24/7 channels apply liveLanguages strict filtering', async () => {
+    const sources = [
+      { source: 'vavoo', id: 'en-ch' },
+      { source: 'vavoo', id: 'es-ch' },
+    ];
+    const { id } = cachedFixture({
+      'en-ch': { ...feed('en-ch'), language: 'English', title: 'Sky Sports' },
+      'es-ch': { ...feed('es-ch'), language: 'Spanish', title: 'Movistar' },
+    }, { sources, match: { category: 'networks', isChannel: true, id: 'vavoo_ch_1' } });
+
+    const result = await handleStream('channel', id, { liveLanguages: 'Spanish', languageFilter: 'only' });
+    expect(result.streams.map(s => s.url)).toEqual(['https://cdn.fixture.test/es-ch.mp4']);
+  });
+
+  test('replay cards, hub episodes, and multipart replays ignore liveLanguages and languageFilter', async () => {
+    const sources = [
+      { source: 'replayzone', id: 'en-rep', name: 'Part 1', url: 'https://replay.test/1' },
+      { source: 'replayzone', id: 'es-rep', name: 'Part 2', url: 'https://replay.test/2' },
+    ];
+    const replayMatch = { category: 'football', status: 'finished', date: String(Date.now() - 48 * 3600 * 1000) };
+    const { id } = cachedFixture({
+      'en-rep': { ...feed('en-rep'), _source: 'replayzone', language: 'English', score: 80 },
+      'es-rep': { ...feed('es-rep'), _source: 'replayzone', language: 'Spanish', score: 90 },
+    }, { sources, match: replayMatch });
+
+    const baseline = await handleStream('tv', id, { languages: 'Spanish' });
+    const withLive = await handleStream('tv', id, { languages: 'Spanish', liveLanguages: 'French', languageFilter: 'only' });
+    expect(withLive.streams.map(s => s.url)).toEqual(baseline.streams.map(s => s.url));
+    expect(withLive.streams.map(s => s.url)).toEqual([
+      'https://cdn.fixture.test/en-rep.mp4',
+      'https://cdn.fixture.test/es-rep.mp4',
+    ]);
+
+    const hubBaseline = await handleStream('series', `${id}:hub_football:1`, { languages: 'Spanish' });
+    const hubWithLive = await handleStream('series', `${id}:hub_football:1`, { languages: 'Spanish', liveLanguages: 'French', languageFilter: 'only' });
+    expect(hubWithLive.streams.map(s => s.url)).toEqual(hubBaseline.streams.map(s => s.url));
+
+    const multiBaseline = await handleStream('series', `${id}:1:1`, { languages: 'Spanish' });
+    const multiWithLive = await handleStream('series', `${id}:1:1`, { languages: 'Spanish', liveLanguages: 'French', languageFilter: 'only' });
+    expect(multiWithLive.streams.map(s => s.url)).toEqual(multiBaseline.streams.map(s => s.url));
   });
 });

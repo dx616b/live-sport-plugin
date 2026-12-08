@@ -7,8 +7,8 @@ const { selectSources, KNOWN_LIVE_SOURCES, KNOWN_REPLAY_SOURCES } = require('../
 describe('Granular Live & Replay Source Separation', () => {
   const sampleSources = [
     { source: 'daddylive', id: 'dl_1' },
-    { source: 'watchfooty', id: 'wf_1' },
-    { source: 'streamedpk', id: 'spk_1' },
+    { source: 'cdnlive', id: 'cl_1' },
+    { source: 'ppvst', id: 'ppv_1' },
     { source: 'soccerfull', id: 'sf_1' },
     { source: 'fullraces', id: 'fr_1' },
     { source: 'replayzone', id: 'rz_1' }
@@ -21,8 +21,8 @@ describe('Granular Live & Replay Source Separation', () => {
       const names = selected.map(s => s.source);
 
       expect(names).toContain('daddylive');
-      expect(names).not.toContain('watchfooty');
-      expect(names).not.toContain('streamedpk');
+      expect(names).not.toContain('cdnlive');
+      expect(names).not.toContain('ppvst');
 
       // Replay sources should remain untouched
       expect(names).toContain('soccerfull');
@@ -36,8 +36,8 @@ describe('Granular Live & Replay Source Separation', () => {
       const names = selected.map(s => s.source);
 
       expect(names).not.toContain('daddylive');
-      expect(names).not.toContain('watchfooty');
-      expect(names).not.toContain('streamedpk');
+      expect(names).not.toContain('cdnlive');
+      expect(names).not.toContain('ppvst');
       expect(names).toContain('soccerfull');
       expect(names).toContain('fullraces');
       expect(names).toContain('replayzone');
@@ -52,8 +52,8 @@ describe('Granular Live & Replay Source Separation', () => {
 
       // Live sources should remain untouched
       expect(names).toContain('daddylive');
-      expect(names).toContain('watchfooty');
-      expect(names).toContain('streamedpk');
+      expect(names).toContain('cdnlive');
+      expect(names).toContain('ppvst');
 
       // Only soccerfull should remain from replays
       expect(names).toContain('soccerfull');
@@ -67,8 +67,8 @@ describe('Granular Live & Replay Source Separation', () => {
       const names = selected.map(s => s.source);
 
       expect(names).toContain('daddylive');
-      expect(names).toContain('watchfooty');
-      expect(names).toContain('streamedpk');
+      expect(names).toContain('cdnlive');
+      expect(names).toContain('ppvst');
       expect(names).not.toContain('soccerfull');
       expect(names).not.toContain('fullraces');
       expect(names).not.toContain('replayzone');
@@ -78,33 +78,33 @@ describe('Granular Live & Replay Source Separation', () => {
   describe('selectSources with both liveSources and replaySources', () => {
     test('strictly filters both dimensions simultaneously', () => {
       const config = {
-        liveSources: 'daddylive,streamedpk',
+        liveSources: 'daddylive,ppvst',
         replaySources: 'fullraces'
       };
       const selected = selectSources(sampleSources, config);
       const names = selected.map(s => s.source);
 
       expect(names).toContain('daddylive');
-      expect(names).toContain('streamedpk');
-      expect(names).not.toContain('watchfooty');
+      expect(names).toContain('ppvst');
+      expect(names).not.toContain('cdnlive');
 
       expect(names).toContain('fullraces');
       expect(names).not.toContain('soccerfull');
       expect(names).not.toContain('replayzone');
     });
 
-    test('handles embedst and embedindia aliases through streamedpk toggle', () => {
+    test('handles independent live source toggles', () => {
       const sourcesWithAliases = [
         { source: 'embedindia', id: 'ei_1' },
         { source: 'embedst', id: 'es_1' },
         { source: 'daddylive', id: 'dl_1' }
       ];
-      const withSpk = selectSources(sourcesWithAliases, { liveSources: 'streamedpk' });
-      expect(withSpk.map(s => s.source)).toEqual(expect.arrayContaining(['embedindia', 'embedst']));
-      expect(withSpk.map(s => s.source)).not.toContain('daddylive');
+      const withEmbedst = selectSources(sourcesWithAliases, { liveSources: 'embedst,embedindia' });
+      expect(withEmbedst.map(s => s.source)).toEqual(expect.arrayContaining(['embedindia', 'embedst']));
+      expect(withEmbedst.map(s => s.source)).not.toContain('daddylive');
 
-      const withoutSpk = selectSources(sourcesWithAliases, { liveSources: 'daddylive' });
-      expect(withoutSpk.map(s => s.source)).toEqual(['daddylive']);
+      const withoutEmbedst = selectSources(sourcesWithAliases, { liveSources: 'daddylive' });
+      expect(withoutEmbedst.map(s => s.source)).toEqual(['daddylive']);
     });
   });
 
@@ -115,7 +115,7 @@ describe('Granular Live & Replay Source Separation', () => {
       const names = selected.map(s => s.source);
 
       expect(names).toEqual(expect.arrayContaining(['daddylive', 'soccerfull']));
-      expect(names).not.toContain('watchfooty');
+      expect(names).not.toContain('cdnlive');
       expect(names).not.toContain('fullraces');
     });
 
@@ -153,7 +153,7 @@ describe('Granular Live & Replay Source Separation', () => {
     });
 
     test('contains all expected live source checkboxes', () => {
-      for (const src of ['streamedpk', 'daddylive', 'watchfooty', 'cdnlive', 'streamsports99', 'timstreams', 'damitv', 'ppvst', 'sktech']) {
+      for (const src of ['daddylive', 'cdnlive', 'streamsports99', 'timstreams', 'damitv', 'ppvst', 'sktech']) {
         expect(html).toMatch(new RegExp(`<input[^>]*value="${src}"`));
       }
     });

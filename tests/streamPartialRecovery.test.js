@@ -8,7 +8,7 @@ jest.mock('../src/services/TimingRuntime', () => ({ relations: null }));
 jest.mock('../src/catalog', () => ({ isReplayMatch: () => false }));
 
 const container = require('../src/container');
-const { safeFetch } = require('../src/services/ProviderOutbound');
+const { safeFetch, streamingFetch } = require('../src/services/ProviderOutbound');
 const { mintVerifiedSources, handleStream } = require('../src/streams');
 const Cache = require('../src/services/StreamResolveCache');
 const TimStreamsProvider = require('../src/providers/TimStreamsProvider');
@@ -36,6 +36,21 @@ beforeEach(() => {
     cacheService: { findMatch: () => match }, ppvStProvider: { resolveStream: jest.fn(async () => [direct('ppv'), web()]) } };
   container.resolve.mockImplementation(name => services[name]);
   safeFetch.mockReset().mockResolvedValue(ok());
+  streamingFetch.mockReset().mockResolvedValue({
+    ok: true,
+    status: 206,
+    headers: { get: () => '1024' },
+    body: {
+      getReader: () => {
+        let done = false;
+        return {
+          read: async () => (done ? { done: true } : (done = true, { done: false, value: new Uint8Array(64) })),
+          cancel: async () => {},
+          releaseLock: () => {}
+        };
+      }
+    }
+  });
   for (const name of ['log', 'warn', 'error']) jest.spyOn(console, name).mockImplementation(() => {});
 });
 afterEach(() => {
@@ -156,8 +171,8 @@ test('a verified healthy TimStreams feed survives another embed failure with a n
 test('a partial positive response gets a short client cache, then a complete warm list recovers normal caching', async () => {
   let release;
   services.ppvStProvider.resolveStream.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-  services.watchFootyProvider = { resolveStream: jest.fn(async () => [{ title: 'Fast feed', url: 'https://cdn.fixture.test/fast.mp4' }]) };
-  const event = { ...match, sources: [source, { source: 'watchfooty', id: 'fast' }] };
+  services.cdnLiveProvider = { resolveStream: jest.fn(async () => [{ title: 'Fast feed', url: 'https://cdn.fixture.test/fast.mp4' }]) };
+  const event = { ...match, sources: [source, { source: 'cdnlive', id: 'fast' }] };
   services.cacheService.findMatch = () => event;
   let first;
   const request = handleStream('tv', 'nuvio_sport_partial', {}).then(value => { first = value; });
@@ -176,11 +191,11 @@ test('a partial positive response gets a short client cache, then a complete war
 test('a cached retryable web fallback hidden by another direct still shortens the client cache', async () => {
   safeFetch.mockRejectedValueOnce(busy());
   await cache.getOrCreate(key, mint);
-  services.watchFootyProvider = { resolveStream: jest.fn(async () => [{ title: 'Fast feed', url: 'https://cdn.fixture.test/fast.mp4' }]) };
-  services.cacheService.findMatch = () => ({ ...match, sources: [source, { source: 'watchfooty', id: 'fast' }] });
+  services.cdnLiveProvider = { resolveStream: jest.fn(async () => [{ title: 'Fast feed', url: 'https://cdn.fixture.test/fast.mp4' }]) };
+  services.cacheService.findMatch = () => ({ ...match, sources: [source, { source: 'cdnlive', id: 'fast' }] });
   const response = await handleStream('tv', 'nuvio_sport_partial', {});
   expect(response.streams).toHaveLength(1);
-  expect(response.streams[0]._source).toBe('watchfooty');
+  expect(response.streams[0]._source).toBe('cdnlive');
   expect(response).toMatchObject({ cacheMaxAge: 2, staleRevalidate: 0, staleError: 0 });
   expect(JSON.stringify(response)).not.toContain(DIRECT_RETRY_HINT);
 });
@@ -263,15 +278,4 @@ test('LRU eviction during publication does not displace the newer unrelated entr
   expect(await pending).toEqual([]);
   expect(cache.entries.has(otherKey)).toBe(true);
   expect(cache.entries.has(key)).toBe(false);
-});
-
-test('a Leaf overlay change fences a publication even after its local entry expired', async () => {
-  slowPublicationCache();
-  const leafKey = 'leaf:partial:old-feed';
-  const cron = new CronService({ streamResolveCache: cache });
-  setTimeout(() => { expect(cache.get(leafKey)).toBeNull(); cron._invalidateOverlayMatch(match.id); }, 2000);
-  const pending = cache.getOrCreate(leafKey, async () => markInconclusiveStreams([web()], 'capacity'));
-  await jest.advanceTimersByTimeAsync(2000);
-  expect(await pending).toEqual([]);
-  expect(cache.entries.has(leafKey)).toBe(false);
 });

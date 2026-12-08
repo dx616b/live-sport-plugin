@@ -12,8 +12,25 @@ const os = require('os');
 const { BREAKER_TIMEOUT_MS } = require('../services/CircuitBreakerService');
 const { createHash } = require('node:crypto');
 const { checkDaddyLiveMedia } = require('../services/DaddyLiveMediaCheck');
+const FolderProbeBreaker = require('../services/FolderProbeBreaker');
+
+/**
+ * Verified DaddyLive channel id -> HDM1 (wideiptv.top) slug map.
+ *
+ * For these channels the folder page is not needed to learn the slug: the
+ * player page `wideiptv.top/player/<slug>` (~10 KB) carries the stream URL, and
+ * the folder page costs ~685 KB per uncached resolution. Every entry was
+ * validated offline (strict digit and country rules, playable MPEG-TS). Ids
+ * whose slug is ambiguous (274, 362) are intentionally absent. A mapped
+ * channel that fails on this route still falls back to the folder probes.
+ * DADDYLIVE_HDM1_FASTPATH=0 disables it.
+ */
+let HDM1_SLUGS = {};
+try { HDM1_SLUGS = require('../data/hdm1_slugs.json'); } catch (_) { HDM1_SLUGS = {}; }
+const HDM1_SLUG_RE = /^[A-Za-z0-9]{1,64}$/;
 const { inconclusiveErrorReason, markInconclusiveStreams } = require('../services/StreamResolutionOutcome');
 
+const { extractPlayerPhpRefs } = require('./DaddyLivePlayerRef');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36';
 const MEDIA_CHECK_BUDGET_MS = 1200;
 
@@ -206,65 +223,6 @@ function isDeadEmbedHost(urlOrHost) {
   return DEAD_EMBED_HOSTS.has(String(host).toLowerCase());
 }
 
-const PHP_TOKEN_QUOTE_DELIMS = /["']/;
-const PHP_TOKEN_ANY_DELIMS = /["'\s]/;
-// No real endpoint token is longer than this; the cap is what makes the scan
-// immune to multi-MB inline payloads.
-const PHP_TOKEN_MAX_LEN = 4096;
-
-/**
- * Return the delimiter-bounded token around `needle` that starts at `at`.
- *
- * WHY THIS EXISTS: the JSON player hop used to be located with
- *   /([^"']*player\.php)/i
- *   /([^"'\s]*player\.php\?[^"'\s]*[?&]id=\d+[^"'\s]*)/i
- * Both begin with an unbounded negated class, so when the page has no early
- * match the engine retries the scan at EVERY character position: O(n^2).
- * Packed embed pages routinely inline a quote-free numeric array hundreds of
- * KB long, which turned a single resolution into minutes of pinned CPU
- * (measured on production: one core saturated for hours, node-cron ticks
- * missed, HTTP stalled). This scans linearly and never walks more than
- * `maxLen` characters around the needle.
- */
-function tokenAround(html, at, needleLen, delims, maxLen = PHP_TOKEN_MAX_LEN) {
-  let start = at;
-  let end = at + needleLen;
-  while (start > 0 && at - start < maxLen && !delims.test(html[start - 1])) start--;
-  while (end < html.length && end - at < maxLen && !delims.test(html[end])) end++;
-  return html.slice(start, end);
-}
-
-/** First `player.php` reference in the page, bounded by quotes. May be a template. */
-function findPlayerPhpRef(html) {
-  const at = html.indexOf('player.php');
-  if (at < 0) return null;
-  const needle = 'player.php';
-  let start = at;
-  while (start > 0 && at - start < PHP_TOKEN_MAX_LEN && !PHP_TOKEN_QUOTE_DELIMS.test(html[start - 1])) start--;
-  // Deliberately stops at `player.php` (no query): callers append `?id=<channelId>`
-  // when the token has no numeric id yet.
-  return html.slice(start, at + needle.length);
-}
-
-/**
- * First concrete `player.php?...id=N` call in the page, bounded by quotes/space.
- *
- * Matches the historical behaviour exactly: the old pattern was
- *   /([^"'\s]*player\.php\?[^"'\s]*[?&]id=\d+[^"'\s]*)/i
- * so it required a SECOND `?`/`&` before `id=` (e.g. `player.php?x=1&id=5`)
- * and never matched the common `player.php?id=91` shape. Preserved on purpose:
- * that case falls through to endpointRef + channelId, which is known-good.
- */
-function findPlayerPhpCall(html) {
-  const needle = 'player.php?';
-  for (let at = html.indexOf(needle); at >= 0; at = html.indexOf(needle, at + 1)) {
-    const token = tokenAround(html, at, needle.length, PHP_TOKEN_ANY_DELIMS);
-    const afterQuery = token.slice(token.indexOf(needle) + needle.length);
-    if (/[?&]id=\d+/.test(afterQuery)) return token;
-  }
-  return null;
-}
-
 /**
  * Timeout (ms) for a DaddyLive SCHEDULE / CHANNEL fetch - the SYNC path only.
  *
@@ -350,6 +308,16 @@ class DaddyLiveProvider extends BaseProvider {
     // Its other target (ksohls.ru) is dead and is skipped per host below.
     this.folders = ['player', 'cast', 'plus', 'casting'];
     this._decoded = new Map(); // sourceId -> { streams, expiresAt }
+    // Stops re-downloading the ~650 KB folder page of a folder that has missed
+    // for every recent channel. DADDYLIVE_FOLDER_BREAKER=0 disables it.
+    this.hdm1Slugs = process.env.DADDYLIVE_HDM1_FASTPATH === '0' ? {} : HDM1_SLUGS;
+    this.folderBreaker = process.env.DADDYLIVE_FOLDER_BREAKER === '0'
+      ? null
+      : new FolderProbeBreaker({
+        failureThreshold: Number(process.env.DADDYLIVE_FOLDER_MISS_THRESHOLD) || 15,
+        openMs: Number(process.env.DADDYLIVE_FOLDER_OPEN_MS) || 180000,
+        quietMs: Number(process.env.DADDYLIVE_FOLDER_QUIET_MS) || 900000
+      });
 
     // Self-healing domain knowledge. The container injects `iframeDomainRegistry`
     // by proxy name; loading lazily otherwise keeps unit tests that construct the
@@ -565,13 +533,16 @@ class DaddyLiveProvider extends BaseProvider {
     try { idFromQuery = new URL(pageUrl).searchParams.get('id'); } catch (_) {}
     const channelId = (idFromCall && idFromCall[1]) || (idFromAttr && idFromAttr[1]) || idFromQuery || null;
 
-    const endpointRef = findPlayerPhpRef(html);
     let phpUrl = null;
-    const concrete = findPlayerPhpCall(html);
-    if (concrete) {
-      try { phpUrl = new URL(concrete, pageUrl).toString(); } catch (_) { phpUrl = null; }
-    } else if (channelId && endpointRef) {
-      try { phpUrl = new URL(endpointRef, pageUrl).toString(); } catch (_) { phpUrl = null; }
+    {
+      // Bounded extraction (see DaddyLivePlayerRef): includes() alone still left a
+      // quadratic scan for pages that mention player.php after a long quote-free run.
+      const { concrete, endpointRef } = extractPlayerPhpRefs(html);
+      if (concrete) {
+        try { phpUrl = new URL(concrete, pageUrl).toString(); } catch (_) { phpUrl = null; }
+      } else if (channelId && endpointRef) {
+        try { phpUrl = new URL(endpointRef, pageUrl).toString(); } catch (_) { phpUrl = null; }
+      }
     }
 
     if (phpUrl) {
@@ -1075,6 +1046,25 @@ class DaddyLiveProvider extends BaseProvider {
     return matches;
   }
 
+  _hdm1SlugFor(sourceId) {
+    const slug = this.hdm1Slugs && this.hdm1Slugs[String(sourceId)];
+    return typeof slug === 'string' && HDM1_SLUG_RE.test(slug) ? slug : null;
+  }
+
+  _recordFolderVerdict(key, folder, verdict) {
+    const b = this.folderBreaker;
+    if (!b || !key) return;
+    if (verdict === 'hit') {
+      if (b.recordHit(key)) console.warn(`[${this.name}] Folder probe resumed`, JSON.stringify({ folder }));
+    } else if (verdict === 'miss') {
+      if (b.recordMiss(key)) {
+        console.warn(`[${this.name}] Folder probe paused after repeated misses`, JSON.stringify({ folder, pauseMs: b.openMs }));
+      }
+    } else {
+      b.recordInconclusive(key);
+    }
+  }
+
   async resolveStream(sourceId, matchCategory, matchTitle, src = {}, opts = {}) {
     const control = { signal: opts?.signal };
     try {
@@ -1111,32 +1101,54 @@ class DaddyLiveProvider extends BaseProvider {
     // result stops the scan and keeps the web fallback briefly retryable.
     let fallbackStream = null;
 
+    // Verified-slug route first (one small page instead of a ~685 KB folder
+    // page); the folders remain the fallback for anything it cannot resolve.
+    const directSlug = this._hdm1SlugFor(sId);
+    const probes = [];
+    if (directSlug) probes.push({ direct: directSlug });
+    for (const f of this.folders) probes.push({ folder: f });
+    let directTried = false;
+
     // Probe folders across mirror domains
     for (const base of this.baseDomains) {
       if (foundDirect || fallbackStream || retryReason) break;
 
-      for (const folder of this.folders) {
+      for (const probe of probes) {
+        const isDirect = Boolean(probe.direct);
+        if (isDirect && directTried) continue;
+        const folder = probe.folder;
         // Stop at the first manifest rather than hunting the rest of the matrix
         // for a registry-known terminal host (see the bound explained above).
         if (foundDirect || fallbackStream || retryReason) break;
 
-        const playerUrl = `${base}/${folder}/stream-${sourceId}.php`;
+        const playerUrl = isDirect
+          ? `https://wideiptv.top/daddy.php?stream=${probe.direct}`
+          : `${base}/${folder}/stream-${sourceId}.php`;
+        const breakerKey = isDirect ? null : `${base}|${folder}`;
+        if (breakerKey && this.folderBreaker && this.folderBreaker.shouldSkip(breakerKey)) continue;
+        let folderVerdict = null; // 'hit' | 'miss' | null (no verdict: error, abort, HTTP failure)
         try {
           throwIfStopped(control);
-          const res = await discoveryRequest(this, playerUrl, {
-            headers: {
-              'User-Agent': UA,
-              'Referer': `${base}/`,
-              'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-            },
-          }, control);
+          let html;
+          if (isDirect) {
+            directTried = true;
+            html = `<iframe src="https://wideiptv.top/player/${probe.direct}"></iframe>`;
+          } else {
+            const res = await discoveryRequest(this, playerUrl, {
+              headers: {
+                'User-Agent': UA,
+                'Referer': `${base}/`,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+              },
+            }, control);
 
-          if (!res.ok) continue;
+            if (!res.ok) continue;
 
-          const html = await discoveryText(res, control);
+            html = await discoveryText(res, control);
+          }
           throwIfStopped(control);
           const allIframeMatches = [...html.matchAll(/<iframe[^>]+src=["']?([^"'\s>]+)["']?/gi)].map((m) => m[1]);
-          if (!allIframeMatches.length) continue;
+          if (!allIframeMatches.length) { folderVerdict = 'miss'; continue; }
 
           let candidateUrls = allIframeMatches.map((raw) => {
             if (raw.startsWith('//')) return 'https:' + raw;
@@ -1252,12 +1264,15 @@ class DaddyLiveProvider extends BaseProvider {
               continue;
             }
           }
+          folderVerdict = (foundDirect || fallbackStream) ? 'hit' : (retryReason ? null : 'miss');
         } catch (error) {
           control.signal?.throwIfAborted();
           if (hardResolutionFailure(error)) throw error;
           const reason = inconclusiveErrorReason(error);
           if (reason) { retryReason = reason; break; }
           // Continue trying next folder/domain
+        } finally {
+          this._recordFolderVerdict(breakerKey, folder, folderVerdict);
         }
       }
     }
@@ -1310,5 +1325,3 @@ class DaddyLiveProvider extends BaseProvider {
 }
 
 module.exports = DaddyLiveProvider;
-module.exports.findPlayerPhpRef = findPlayerPhpRef;
-module.exports.findPlayerPhpCall = findPlayerPhpCall;

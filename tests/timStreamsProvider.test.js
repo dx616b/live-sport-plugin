@@ -9,6 +9,8 @@ jest.mock('../src/services/StreamedWasmPool', () => ({
 process.env.NODE_ENV = 'test';
 
 const TimStreamsProvider = require('../src/providers/TimStreamsProvider');
+const MatchAggregator = require('../src/services/MatchAggregator');
+const container = require('../src/container');
 const { isMatchLive } = require('../src/catalog');
 
 function getNYString(offsetMs) {
@@ -30,12 +32,18 @@ describe('TimStreamsProvider Robust Date and Live Status Handling', () => {
   let provider;
 
   beforeEach(() => {
+    process.env.TIMSTREAMS_ENABLED = 'true';
     provider = new TimStreamsProvider({
       circuitBreaker: {
         wrap: (name, fn) => ({ fire: fn }),
         wrapSync: (name, fn) => ({ fire: fn })
       }
     });
+    provider.fetchChannels = { fire: async () => ({ channels: [] }) };
+  });
+
+  afterEach(() => {
+    delete process.env.TIMSTREAMS_ENABLED;
   });
 
   test('future event is classified as upcoming with popular=0 and is not live', async () => {
@@ -144,12 +152,17 @@ describe('TimStreamsProvider Decryption & Stream Resolution', () => {
   let provider;
 
   beforeEach(() => {
+    process.env.TIMSTREAMS_ENABLED = 'true';
     provider = new TimStreamsProvider({
       circuitBreaker: {
         wrap: (name, fn) => ({ fire: fn }),
         wrapSync: (name, fn) => ({ fire: fn })
       }
     });
+  });
+
+  afterEach(() => {
+    delete process.env.TIMSTREAMS_ENABLED;
   });
 
   test('decodeObfuscatedScript decodes XOR script with 2-paren syntax', () => {
@@ -208,6 +221,9 @@ describe('TimStreamsProvider Decryption & Stream Resolution', () => {
       if (url === 'https://tim-streams.com/api/live-upcoming') {
         return { ok: true, json: async () => ({ events: [] }) };
       }
+      if (url === 'https://tim-streams.com/api/channels') {
+        return { ok: true, json: async () => ({ channels: [] }) };
+      }
       if (url === embedUrl) {
         return {
           ok: true,
@@ -226,15 +242,86 @@ describe('TimStreamsProvider Decryption & Stream Resolution', () => {
     await provider.getMatches();
     const result = await provider.extractM3u8(embedUrl);
     expect(provider.proxyFetch.mock.calls.map(([url]) => url)).toEqual([
-      'https://tim-streams.com/api/live-upcoming', embedUrl, tokenUrl
+      'https://tim-streams.com/api/live-upcoming', 'https://tim-streams.com/api/channels', embedUrl, tokenUrl
     ]);
-    expect(provider.proxyFetch.mock.calls[1][1].headers.Referer).toBe('https://tim-streams.com/');
-    expect(provider.proxyFetch.mock.calls[2][1].headers).toMatchObject({
+    expect(provider.proxyFetch.mock.calls[2][1].headers.Referer).toBe('https://tim-streams.com/');
+    expect(provider.proxyFetch.mock.calls[3][1].headers).toMatchObject({
       Referer: embedUrl, Origin: new URL(embedUrl).origin
     });
     expect(result).not.toBeNull();
     expect(result.m3u8).toBe(finalM3u8);
     expect(result.referer).toBe('https://ehgembxe.cfd');
+  });
+
+  test('extractM3u8 decrypts meta[name="tk"] ticket flow (shoewiki-style embed)', async () => {
+    const embedUrl = 'https://shoewiki.click/z1gz6dtd-7130';
+    const tk = 'c6445fe6956c5dba4e5d80bdfbe42157';
+    const tokenUrl = `https://tims-001.servehttp.com/p/${tk}`;
+    const finalM3u8 = 'https://tims-001.servehttp.com/main/secure/abc/123/nba.m3u8';
+
+    const html = `<!doctype html><html><head><meta name="tk" content="${tk}"></head><body><script src="/js/bundle.js"></script></body></html>`;
+
+    const seed = 77;
+    const tokenBuf = Buffer.alloc(1 + finalM3u8.length);
+    tokenBuf[0] = seed;
+    for (let i = 0; i < finalM3u8.length; i++) {
+      tokenBuf[i + 1] = finalM3u8.charCodeAt(i) ^ tk.charCodeAt(i % tk.length) ^ ((seed + i) & 255);
+    }
+
+    provider.proxyFetch = jest.fn(async (url) => {
+      if (url === embedUrl) return { ok: true, text: async () => html };
+      if (url === tokenUrl) {
+        return {
+          ok: true,
+          arrayBuffer: async () => tokenBuf.buffer.slice(tokenBuf.byteOffset, tokenBuf.byteOffset + tokenBuf.byteLength)
+        };
+      }
+      return { ok: false };
+    });
+
+    const result = await provider.extractM3u8(embedUrl);
+    expect(provider.proxyFetch.mock.calls.map(([u]) => u)).toEqual([embedUrl, tokenUrl]);
+    expect(provider.proxyFetch.mock.calls[1][1].headers).toMatchObject({
+      Referer: embedUrl,
+      Origin: 'https://shoewiki.click'
+    });
+    expect(result).toEqual({
+      m3u8: finalM3u8,
+      referer: 'https://shoewiki.click'
+    });
+  });
+
+  test('extractM3u8 prefers meta[name="tu"] explicit ticket URL over meta[name="tk"]', async () => {
+    const embedUrl = 'https://shoewiki.click/abc-123';
+    const tk = 'deadbeef0123';
+    const tokenUrl = `https://alt-ticket.example.com/p/${tk}`;
+    const finalM3u8 = 'https://cdn.example.com/live/stream.m3u8';
+
+    const html = `<html><head><meta content="${tokenUrl}" name="tu"><meta name="tk" content="ignored"></head></html>`;
+
+    const seed = 19;
+    const tokenBuf = Buffer.alloc(1 + finalM3u8.length);
+    tokenBuf[0] = seed;
+    for (let i = 0; i < finalM3u8.length; i++) {
+      tokenBuf[i + 1] = finalM3u8.charCodeAt(i) ^ tk.charCodeAt(i % tk.length) ^ ((seed + i) & 255);
+    }
+
+    provider.proxyFetch = jest.fn(async (url) => {
+      if (url === embedUrl) return { ok: true, text: async () => html };
+      if (url === tokenUrl) {
+        return {
+          ok: true,
+          arrayBuffer: async () => tokenBuf.buffer.slice(tokenBuf.byteOffset, tokenBuf.byteOffset + tokenBuf.byteLength)
+        };
+      }
+      return { ok: false };
+    });
+
+    const result = await provider.extractM3u8(embedUrl);
+    expect(result).toEqual({
+      m3u8: finalM3u8,
+      referer: 'https://shoewiki.click'
+    });
   });
 
   test('resolveStream constructs HD StreamEntity with proxyHeaders and manifest proxy', async () => {
@@ -256,5 +343,41 @@ describe('TimStreamsProvider Decryption & Stream Resolution', () => {
     expect(mainStream.url).toContain(encodeURIComponent(finalM3u8));
     expect(mainStream.behaviorHints.proxyHeaders.request.Referer).toBe('https://ehgembxe.cfd');
     expect(mainStream.resolution).toBe('HD');
+  });
+});
+
+describe('TimStreams Container & DI Registration', () => {
+  const mockCb = { wrapSync: (n, f) => ({ fire: f }), wrap: (n, f) => ({ fire: f }) };
+
+  test('resolves from container as TimStreamsProvider singleton', () => {
+    const resolved = container.resolve('timStreamsProvider');
+    expect(resolved).toBeInstanceOf(TimStreamsProvider);
+    expect(resolved.name).toBe('TimStreams');
+  });
+
+  test('is disabled by default in MatchAggregator providers list', () => {
+    delete process.env.TIMSTREAMS_ENABLED;
+    const disabledProvider = new TimStreamsProvider({ circuitBreaker: mockCb });
+    const aggregator = new MatchAggregator({ timStreamsProvider: disabledProvider });
+    expect(aggregator.providers).not.toContain(disabledProvider);
+    expect(disabledProvider.isEnabled()).toBe(false);
+  });
+
+  test('is registered in MatchAggregator providers list when TIMSTREAMS_ENABLED=true', () => {
+    process.env.TIMSTREAMS_ENABLED = 'true';
+    try {
+      const enabledProvider = new TimStreamsProvider({ circuitBreaker: mockCb });
+      const aggregator = new MatchAggregator({ timStreamsProvider: enabledProvider });
+      expect(aggregator.providers).toContain(enabledProvider);
+      expect(enabledProvider.isEnabled()).toBe(true);
+    } finally {
+      delete process.env.TIMSTREAMS_ENABLED;
+    }
+  });
+
+  test('is disabled by default with isEnabled() === false', () => {
+    delete process.env.TIMSTREAMS_ENABLED;
+    const disabledProvider = new TimStreamsProvider({ circuitBreaker: mockCb });
+    expect(disabledProvider.isEnabled()).toBe(false);
   });
 });

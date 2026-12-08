@@ -1,10 +1,10 @@
 'use strict';
 
 const { randomBytes } = require('node:crypto');
-const SOURCES = new Set(['leaf', 'daddylive', 'vavoo', 'sktech', 'ppvst', 'damitv', 'ak47live',
+const SOURCES = new Set(['daddylive', 'vavoo', 'sktech', 'ppvst', 'damitv', 'ak47live',
   'golf', 'delta', 'echo', 'replayzone', 'livetv', 'soccerfull', 'basketballvideo', 'nflvideo',
-  'fullraces', 'hockeyreplays', 'mlblive', 'leaf_recap', 'watchfooty', 'cdnlive', 'streamsports99',
-  'timstreams', 'streamsports', 'admin', 'streamedpk', 'embedindia', 'embedst', 'pitsport']);
+  'fullraces', 'hockeyreplays', 'mlblive', 'cdnlive', 'streamsports99',
+  'timstreams', 'streamsports', 'admin', 'embedindia', 'embedst', 'pitsport']);
 const normalizeTimingSource = source => SOURCES.has(source) ? source : 'other';
 
 // Experimental opt-in. IDs never derive from matches, keys or URLs.

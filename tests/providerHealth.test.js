@@ -63,6 +63,28 @@ describe('ProviderHealthService', () => {
     });
   });
 
+  test('records auxiliary index health and enrichment counts', () => {
+    const service = new ProviderHealthService();
+    const aux = provider('Auxiliary', { sourceName: 'aux' });
+
+    service.recordAuxiliaryResult(aux, {
+      itemCount: 12,
+      durationMs: 18.7,
+      note: 'Auxiliary sports channel index ready'
+    });
+    service.recordEnrichment(aux, { enrichedFixtures: 3, totalSourcesAttached: 5 });
+
+    expect(service.snapshot().providers[0]).toMatchObject({
+      id: 'aux',
+      state: 'healthy',
+      matchCount: 12,
+      durationMs: 19,
+      enrichedFixtures: 3,
+      attachedSources: 5,
+      note: 'Auxiliary sports channel index ready'
+    });
+  });
+
   test('reports sync lifecycle and returns isolated snapshots', () => {
     const service = new ProviderHealthService();
     service.startSync();
@@ -85,16 +107,31 @@ describe('provider health dashboard wiring', () => {
   const configure = fs.readFileSync(path.join(__dirname, '..', 'public', 'configure.html'), 'utf8');
   const index = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.js'), 'utf8');
 
-  test('home page sidebar fetches and renders the protected endpoint', () => {
-    expect(home).toContain('<aside class="provider-health"');
-    expect(home).toContain('id="providerHealthPanel"');
-    expect(home).toContain("fetch('/api/provider-health'");
-    expect(home).toContain('renderProviderHealth');
+  const status = fs.readFileSync(path.join(__dirname, '..', 'public', 'status.html'), 'utf8');
+
+  test('dedicated status page fetches and renders the health endpoint', () => {
+    expect(status).toContain('id="providerHealthPanel"');
+    expect(status).toContain("fetch('/api/provider-health'");
+    expect(status).toContain('renderProviderHealth');
   });
 
-  test('dashboard is no longer rendered by the configure page', () => {
-    expect(configure).not.toContain('providerHealthPanel');
-    expect(configure).not.toContain("fetch('/api/provider-health'");
+  test('status page is served at /status with its shared assets', () => {
+    expect(index).toMatch(/app\.get\('\/status'[\s\S]*?status\.html/);
+    for (const asset of ['status.html', 'ui.css', 'provider-icons.js']) {
+      expect(fs.existsSync(path.join(__dirname, '..', 'public', asset))).toBe(true);
+    }
+  });
+
+  test('response time chart does not plot cache hits as zero latency', () => {
+    // recordCached reports durationMs 0, so cached providers must be filtered out.
+    expect(status).toContain("Number.isFinite(p.durationMs) && p.state !== 'cached'");
+  });
+
+  test('dashboard is no longer rendered by the home or configure pages', () => {
+    for (const page of [home, configure]) {
+      expect(page).not.toContain('providerHealthPanel');
+      expect(page).not.toContain("fetch('/api/provider-health'");
+    }
   });
 
   test('endpoint is registered before the catch-all resolver proxy', () => {

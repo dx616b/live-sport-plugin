@@ -7,6 +7,7 @@ const { parseTimezone } = require('./timezone');
 const { getMatchTier } = require('./services/MainstreamRankingService');
 const { extractTeamsFromTitle } = require('./services/TeamNameExtractor');
 const { filterReplayMatches } = require('./services/ReplayFilterService');
+const { parseLiveLeagues, matchesLiveLeague } = require('./services/LiveLeagueFilter');
 
 function getKickoff(d) {
   if (!d) return 0;
@@ -77,7 +78,7 @@ const REPLAY_SPORTS = [
 ];
 
 // Sources whose matches qualify for the replay retention window and replay hubs.
-const REPLAY_SOURCES = new Set(['replayzone', 'livetv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive', 'leaf_recap']);
+const REPLAY_SOURCES = new Set(['replayzone', 'livetv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive']);
 
 // Static tables hoisted to module scope: mapMatchToMetaPreview runs per meta
 // per page, and allocating these per call churned ~7 RegExp objects + a 15-key
@@ -155,7 +156,7 @@ function isMatchLive(match) {
 
   // 2. THE KICKOFF CLOCK IS AUTHORITATIVE.
   //    Providers cache status at fetch time, so a 'live' flag can be wrong in
-  //    both directions: StreamedPk mints it from a stream probe (an upcoming
+  //    both directions: scrapers may mint it from a stream probe (an upcoming
   //    event with an active stream gets flagged live), and scraper caches keep
   //    stale flags for hours. A fixture whose kickoff is still in the future is
   //    therefore NEVER live regardless of the flag, and a fixture inside its
@@ -186,7 +187,7 @@ function isMatchLive(match) {
   }
 
   // 4. 'upcoming' with no usable kickoff: the fresh flag is the only signal
-  //    left, so honour it (streamedpk/ss99 emit this for their never-dated
+  //    left, so honour it (some providers emit this for their never-dated
   //    events; mis-categorised 24/7 channels are already renamed 'networks'
   //    upstream of this function).
   if (match.status === 'upcoming' && !match.date) return false;
@@ -337,15 +338,24 @@ function compareCatalogMatches(a, b, isReplayMode = false) {
   // Sort upcoming by closest kickoff first, replays and live by newest first
   if (dateA > 0 && dateB > 0) {
     if (isReplayMode || aIsLive) {
-      return dateB - dateA;
+      if (dateA !== dateB) return dateB - dateA;
     } else {
-      return dateA - dateB;
+      if (dateA !== dateB) return dateA - dateB;
     }
   } else if (dateA > 0 && dateB === 0) {
     return -1; // A (with date) comes before B (without date)
   } else if (dateA === 0 && dateB > 0) {
     return 1; // B (with date) comes before A (without date)
   }
+
+  if (isReplayMode) {
+    const sfIdA = (a && a.id && a.id.startsWith('sf_')) ? (parseInt(a.id.slice(3), 10) || 0) : 0;
+    const sfIdB = (b && b.id && b.id.startsWith('sf_')) ? (parseInt(b.id.slice(3), 10) || 0) : 0;
+    if (sfIdA > 0 && sfIdB > 0 && sfIdA !== sfIdB) {
+      return sfIdB - sfIdA;
+    }
+  }
+
   return 0;
 }
 
@@ -371,6 +381,7 @@ function sortCatalogMatches(matches, isReplayMode = false) {
       tier: (m && m.category === 'networks') ? 99 : getMatchTier(m),
       pop: m && m.popular === '1' ? 1 : 0,
       kickoff: m && m.date ? getKickoff(m.date) : 0,
+      sfId: (m && m.id && m.id.startsWith('sf_')) ? (parseInt(m.id.slice(3), 10) || 0) : 0,
       idx: i,
     };
   }
@@ -399,10 +410,14 @@ function sortCatalogMatches(matches, isReplayMode = false) {
       if (dayA > 0 && dayB === 0) return -1;
       if (dayA === 0 && dayB > 0) return 1;
       if (a.tier !== b.tier) return a.tier - b.tier; // Mainstream (NHL/NBA) before Minor/Junior within the day
-      if (a.pop !== b.pop) return b.pop - a.pop;
       if (a.kickoff > 0 && b.kickoff > 0 && a.kickoff !== b.kickoff) {
         return b.kickoff - a.kickoff;
       }
+      // For SoccerFull replays without explicit kickoff, numeric ID indicates recency (higher is newer)
+      if (a.sfId > 0 && b.sfId > 0 && a.sfId !== b.sfId) {
+        return b.sfId - a.sfId;
+      }
+      if (a.pop !== b.pop) return b.pop - a.pop;
       return a.idx - b.idx;
     }
 
@@ -511,6 +526,14 @@ function mapMatchToMetaPreview(match, config = {}, reqType = 'tv') {
   if (providerThumb && (/ppvservices\.st/i.test(providerThumb) || /unique-tournament/i.test(providerThumb) || /ondemand\.st/i.test(providerThumb))) providerThumb = null;
   if (providerLogo && (/ppvservices\.st/i.test(providerLogo) || /unique-tournament/i.test(providerLogo) || /ondemand\.st/i.test(providerLogo))) providerLogo = null;
 
+  // Filter out SportzX raw team flags/posters so Nuvio composes rich cinematic match cards
+  if (providerPoster && (/sportzx/i.test(providerPoster) || /blogger\.googleusercontent/i.test(providerPoster))) providerPoster = null;
+  if (providerThumb && (/sportzx/i.test(providerThumb) || /blogger\.googleusercontent/i.test(providerThumb))) providerThumb = null;
+  if (match.id && String(match.id).startsWith('nuvio_sport_sportzx_')) {
+    providerPoster = null;
+    providerThumb = null;
+  }
+
   // Filter out PitSport posters/thumbnails for non-motorsport events
   const isMotorsportOrF1 = match.category === 'motorsport' || /formula|rally|supercar|motocross|karting|motor/i.test(match.category || '');
   if (!isMotorsportOrF1) {
@@ -544,7 +567,17 @@ function mapMatchToMetaPreview(match, config = {}, reqType = 'tv') {
   // ONLY for continuous 24/7 TV channels (e.g. networks catalog) — NEVER discard provider thumbnails
   // for sporting events, motorsport, or replays!
   const is247Channel = (match.category === 'networks' || match.isChannel || (match.id && (match.id.startsWith('dlv_ch_') || match.id.startsWith('cdn_ch_') || match.id.startsWith('sktech_ch_') || match.id.startsWith('vavoo_') || match.id.startsWith('scorezone_ch_') || match.id.includes('_ch_')))) && !isMatchup;
-  const customLogo = (is247Channel || (!isReplay && !isMotorsport)) ? getChannelLogo(match.title) : null;
+  // Live and upcoming sporting events always use our own generated /img/match
+  // poster regardless of what artwork a provider supplies; provider artwork is
+  // only used for 24/7 channels and replays.
+  const useOwnEventPoster = !isReplay && !is247Channel;
+  if (useOwnEventPoster) {
+    providerPoster = null;
+    providerThumb = null;
+    providerLogo = null;
+    isChannelThumbnail = false;
+  }
+  const customLogo = is247Channel ? getChannelLogo(match.title) : null;
   if (customLogo && !isMatchup && !isReplay && !isMotorsport) {
     isChannelThumbnail = false; // We want to use it as the main artwork, not a tiny badge
     providerLogo = customLogo;
@@ -676,7 +709,7 @@ function mapMatchToMetaPreview(match, config = {}, reqType = 'tv') {
   // Using our crisp plugin badge ensures our branded logo is displayed every time a stream buffers.
   const logo = `${BASE_URL}/logo.png`;
   
-  const matchBackground = match.background ? normalizeImageUrl(match.background) : null;
+  const matchBackground = (!useOwnEventPoster && match.background) ? normalizeImageUrl(match.background) : null;
   // If the poster was embedded, embed the background too since it defaults to poster
   const embedBg = (!matchBackground && poster.includes('embed=1')) || false;
   let background = matchBackground ? (buildImg(matchBackground, posterText, color) || poster) : poster;
@@ -802,7 +835,7 @@ function mapMatchToMetaPreview(match, config = {}, reqType = 'tv') {
     const getReplaySourceRank = (s) => {
       const name = (s.name || '').toLowerCase();
       const prov = s.source || '';
-      if (prov === 'soccerfull' || prov === 'replayzone' || prov === 'fullraces' || prov === 'basketballvideo' || prov === 'nflvideo' || prov === 'hockeyreplays' || prov === 'mlblive' || prov === 'leaf_recap') {
+      if (prov === 'soccerfull' || prov === 'replayzone' || prov === 'fullraces' || prov === 'basketballvideo' || prov === 'nflvideo' || prov === 'hockeyreplays' || prov === 'mlblive') {
         if (/part\s*1|1st\s*half|full/i.test(name)) return 1;
         if (/part\s*2|2nd\s*half/i.test(name)) return 2;
         return 3;
@@ -886,41 +919,12 @@ const _metaCache = new Map(); // key → { data, expiresAt, revision }
 const HUB_META_CACHE_MAX = 24;
 const _hubMetaCache = new Map(); // key → { data, expiresAt, revision }
 
-let _liveOverlayRef;
-/**
- * Resolve the live overlay service once per process.
- *
- * Guarded rather than required: catalog.js is also loaded by tests that build a
- * partial container, and a missing registration must degrade to "no overlay"
- * (the exact pre-feature behaviour) instead of throwing on a request path.
- */
-function _liveOverlay() {
-  if (_liveOverlayRef !== undefined) return _liveOverlayRef;
-  try {
-    if (typeof container.hasRegistration === 'function' && !container.hasRegistration('liveOverlayService')) {
-      _liveOverlayRef = null;
-      return null;
-    }
-    _liveOverlayRef = container.resolve('liveOverlayService') || null;
-  } catch (_) {
-    _liveOverlayRef = null;
-  }
-  return _liveOverlayRef;
-}
-
 function _metaCacheRevision() {
   const cacheService = container.resolve('cacheService');
   // Poll for cross-worker snapshots before trusting a memo hit. This returns
   // the internal read-only array without cloning or projecting any matches.
   if (typeof cacheService.getMatchesReadOnly === 'function') cacheService.getMatchesReadOnly();
-  // The overlay is a second source of truth for stream availability. Meta
-  // projections do not list sources today, so this is an invariant guard rather
-  // than a bug fix: it stops a memoised projection from ever disagreeing with
-  // what /streams is about to return if availability reaches the preview later.
-  // Cheap - getRevision() polls the shared file, throttled to 1s.
-  const overlay = _liveOverlay();
-  const overlayRev = overlay ? overlay.getRevision() : 0;
-  return `${cacheService.rev || 0}:${overlayRev}`;
+  return `${cacheService.rev || 0}`;
 }
 
 function _metaCacheKey(id, config, responseType) {
@@ -1002,10 +1006,19 @@ function _wireLogoInvalidationHook() {
   } catch (_) {}
 }
 
-function _stableSig(obj) {
-  if (obj === null || obj === undefined) return '';
-  if (typeof obj !== 'object') return String(obj);
-  return Object.keys(obj).sort().map(k => `${k}=${_stableSig(obj[k])}`).join('&');
+function _canonicalJson(val) {
+  if (val === undefined) return 'undefined';
+  if (val === null) return 'null';
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (typeof val === 'string') return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return '[' + val.map(_canonicalJson).join(',') + ']';
+  }
+  if (typeof val === 'object') {
+    const keys = Object.keys(val).sort();
+    return '{' + keys.map(k => JSON.stringify(k) + ':' + _canonicalJson(val[k])).join(',') + '}';
+  }
+  return JSON.stringify(String(val));
 }
 
 async function handleCatalog(type, id, extra, config) {
@@ -1021,7 +1034,7 @@ async function handleCatalog(type, id, extra, config) {
     const cacheService = container.resolve('cacheService');
     const gen = (cacheService && cacheService.rev) || 0;
     const conf = config || (extra && extra.config) || {};
-    const pageKey = `${type}|${id}|${_stableSig(extra || {})}|${_stableSig(conf)}|${gen}`;
+    const pageKey = `catalogPage\0${type}\0${id}\0${_canonicalJson(extra || {})}\0${_canonicalJson(conf)}\0${gen}`;
 
     const hit = _catalogPageCache.get(pageKey);
     if (hit && Date.now() <= hit.expiresAt) {
@@ -1390,8 +1403,10 @@ async function handleReplayCatalog(id, extra, config, reqType = 'tv') {
     matches = recent.length >= 10 ? recent : matches.slice(0, 40);
   } else if (filterType === 'premier_league' || filterType === 'epl') {
     matches = matches.filter(m => (m.league && /premier/i.test(m.league)) || /premier\s*league/i.test(m.title));
+  } else if (filterType === 'nations_league' || filterType === 'international') {
+    matches = matches.filter(m => (m.league && /nations\s*league|world\s*cup|euro(?:pean)?\s*championship|copa\s*america|international/i.test(m.league)) || /nations\s*league|world\s*cup|international/i.test(m.title));
   } else if (filterType === 'ucl' || filterType === 'champions_league') {
-    matches = matches.filter(m => (m.league && /champions|europa|conference|uefa/i.test(m.league)) || /champions\s*league|europa\s*league/i.test(m.title));
+    matches = matches.filter(m => (m.league && /champions|europa|conference|uefa|nations\s*league/i.test(m.league)) || /champions\s*league|europa\s*league|nations\s*league/i.test(m.title));
   } else if (filterType === 'european') {
     matches = matches.filter(m => (m.league && /la\s*liga|serie\s*a|bundesliga|ligue\s*1/i.test(m.league)));
   } else if (filterType === 'f1') {
@@ -1535,6 +1550,19 @@ async function handleCatalogUncached(type, id, extra, config) {
     }
     return true;
   });
+
+  // Filter currently live non-channel fixtures by live leagues preference.
+  // Replays keep their existing behavior (guarded by !isReplayMode).
+  const liveLeaguesSelection = parseLiveLeagues(conf.liveLeagues);
+  if (liveLeaguesSelection !== null && !isReplayMode) {
+    filteredMatches = filteredMatches.filter(m => {
+      const isChannel = m.category === 'networks' || Boolean(m.isChannel);
+      if (!isChannel && isMatchLive(m)) {
+        return matchesLiveLeague(m, liveLeaguesSelection);
+      }
+      return true;
+    });
+  }
 
   filteredMatches = sortCatalogMatches(filteredMatches, isReplayMode);
 
@@ -1814,8 +1842,8 @@ async function handleMeta(type, id, config) {
   //   - LIVE matches only (replays / upcoming / 24/7 networks are skipped), so we
   //     never mint tokens for content nobody is about to watch;
   //   - ALL sources, not just the top few. Minting only the top 3 meant the
-  //     remaining providers (WatchFooty is commonly 4th) were minted while the
-  //     user was already waiting - which is exactly where the delay came from.
+  //     remaining providers were minted while the user was already waiting -
+  //     which is exactly where the delay came from.
   //   - setImmediate defers the work one event-loop tick so the meta JSON is
   //     fully flushed to the socket before stream-token minting begins.
   try {

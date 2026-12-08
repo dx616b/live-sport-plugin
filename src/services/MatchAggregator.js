@@ -11,10 +11,18 @@ const STOP_WORDS = new Set([
 ]);
 
 const { parseTimezone } = require('../timezone');
-const { OVERLAY_SOURCE: LEAF_OVERLAY_SOURCE } = require('./LiveOverlayService');
 const ChannelIdentityService = require('./ChannelIdentityService');
 const MatchEntity = require('../domain/MatchEntity');
 const { eventSquadIdentity, canonicalizeAge } = require('./EventSquadIdentity');
+const { findDroppedLiveFixtures, formatDropLine } = require('./LiveDropReport');
+const {
+  MOTORSPORT_KEYWORD_RE,
+  extractMotorsportSeries,
+  extractMotorsportSeriesT,
+  extractMotorsportSession,
+  extractMotorsportSessionT,
+  getScheduledMotorsportClaim
+} = require('./MotorsportIdentity');
 
 /**
  * Parses a provider-supplied match date into epoch milliseconds.
@@ -49,11 +57,6 @@ function _parseEventDate(raw) {
 }
 
 const DAY_MS = 86400000;
-// Live-overlay candidate window. An ephemeral provider only publishes fixtures
-// that are live or about to be; a catalog row dated further away than this
-// cannot be the same event, so it is dropped before the expensive
-// normalisation pass (see buildLiveOverlay).
-const LIVE_OVERLAY_WINDOW_MS = 12 * 60 * 60 * 1000;
 const MAX_REPLAY_CLAIMS = 32;
 const REPLAY_DAY_PROVIDERS = new Set(['basketballvideo', 'hockeyreplays', 'nflvideo', 'mlblive', 'soccerfull']);
 const REPLAY_MONTHS = 'january february march april may june july august september october november december'.split(' ');
@@ -477,113 +480,26 @@ const MOTORSPORT_GENERICS = new Set([
   'f1', 'f2', 'f3', 'f4', 'fe', 'motogp', 'moto2', 'moto3', 'nascar', 'xfinity', 'indycar', 'wsbk', 'wrc', 'dtm', 'rally', 'superbike',
   'race', 'sunday', 'saturday', 'friday', 'thursday', 'wednesday', 'tuesday', 'monday',
   'practice', 'qualifying', 'sprint', 'championship', 'world', 'cup',
+  'fp1', 'fp2', 'fp3', 'fp4', 'p1', 'p2', 'p3', 'p4', 'q1', 'q2', 'q3', 'sq1', 'sq2', 'sq3', 'quali', 'shootout', 'free', 'gran', 'premio', 'de', 'la',
   'full', 'replay', 'show', 'season', 'review', 'series', 'day',
   'january', 'february', 'march', 'april', 'may', 'june',
   'july', 'august', 'september', 'october', 'november', 'december'
 ]);
 
-// Every non-'other' branch of _extractMotorsportSeriesT requires one of these
-// keywords in the title or league, so their absence proves the result is
-// 'other' and the ~40-regex battery can be skipped. False positives are
-// harmless (they only run the full classifier).
-const MOTORSPORT_KEYWORD_RE = /formula|nascar|xfinity|truck|indy|indianapolis|moto|superbike|wsbk|wrc|rally|dtm|prix|cup|\bf[- ]?[1-4]\b/i;
-
 function _extractMotorsportSeries(title, league = '') {
-  return _extractMotorsportSeriesT(_foldText(title || '').toLowerCase(), _foldText(league || '').toLowerCase());
+  return extractMotorsportSeries(title, league);
 }
 
-// t / l are already folded AND lowercased by the caller.
 function _extractMotorsportSeriesT(t, l) {
-  const matchSeries = (str) => {
-    if (!str) return null;
-    if (/\bf1\s*academy\b|\bformula\s*4\b|\bf4\b/i.test(str)) return 'f4';
-    if (/\bformula\s*e\b|\bformula-e\b|\be-prix\b|\beprix\b/i.test(str)) return 'fe';
-    if (/\bformula\s*(?:two|2)\b|\bf[- ]?2\b/i.test(str)) return 'f2';
-    if (/\bformula\s*(?:three|3)\b|\bf[- ]?3\b/i.test(str)) return 'f3';
-    if (/\bformula\s*(?:one|1)\b|\bf[- ]?1\b|\bformulaone\b/i.test(str)) return 'f1';
-    if (/\bnascar\s*xfinity\b|\bxfinity\s*series\b|\bxfinity\b/i.test(str)) return 'nascar_xfinity';
-    if (/\bnascar\s*craftsman\s*truck\b|\bcraftsman\s*truck\b|\btruck\s*series\b|\bnascar\s*truck\b/i.test(str)) return 'nascar_truck';
-    if (/\bnascar\b|\bcup\s*series\b|\bmonster\s*energy\s*cup\b|\bsprint\s*cup\b/i.test(str)) return 'nascar';
-    if (/\bindycar\b|\bindy\s*500\b|\bindianapolis\s*500\b/i.test(str)) return 'indycar';
-    if (/\bmoto\s*2\b|\bmoto2\b/i.test(str)) return 'moto2';
-    if (/\bmoto\s*3\b|\bmoto3\b/i.test(str)) return 'moto3';
-    if (/\bmotogp\b/i.test(str)) return 'motogp';
-    if (/\bwsbk\b|\bworld\s*superbike\b|\bsuperbike\b/i.test(str)) return 'wsbk';
-    if (/\bwrc\b|\bworld\s*rally\b/i.test(str)) return 'wrc';
-    if (/\bdtm\b/i.test(str)) return 'dtm';
-    return null;
-  };
-
-  const fromTitle = matchSeries(t);
-  if (fromTitle) return fromTitle;
-  const fromLeague = matchSeries(l);
-  if (fromLeague) return fromLeague;
-
-  if (/\brally\b/i.test(t) || /\brally\b/i.test(l)) return 'wrc';
-
-  return 'other';
+  return extractMotorsportSeriesT(t, l);
 }
 
 function _extractMotorsportSession(title) {
-  if (!title) return 'race';
-  return _extractMotorsportSessionT(_foldText(title).toLowerCase());
+  return extractMotorsportSession(title);
 }
 
-// s is already folded AND lowercased by the caller.
 function _extractMotorsportSessionT(s) {
-  if (!s) return 'race';
-
-  // 1. Season Review
-  if (/\b(?:season|year)\s*in\s*review\b|\bseason\s*review\b/i.test(s)) {
-    return 'season_review';
-  }
-
-  // 2. Pre / Post race / Shows / Media
-  if (/\bpre[\s-]race\b|\bthe\s*f1\s*show\b|\bf1\s*show\b|\bpaddock\s*uncut\b|\bpaddock\b|\bpreview\b|\bpress\s*conference\b/i.test(s)) {
-    return 'pre_race';
-  }
-  if (/\bpost[\s-]race\b|\bchequered\s*flag\b|\bafter\s*the\s*flag\b/i.test(s)) {
-    return 'post_race';
-  }
-
-  // 3. Testing & Shakedown days
-  const isTestingOrShakedown = /\b(?:test|testing|shakedown)\b/i.test(s);
-  const dayMatch = s.match(/\bday[\s-]?([1-4])\b/i);
-  if (dayMatch && (isTestingOrShakedown || !/\b(?:practice|qualifying|sprint|race)\b/i.test(s))) {
-    return `day_${dayMatch[1]}`;
-  }
-  if (isTestingOrShakedown) {
-    return 'testing';
-  }
-
-  // 4. Practice sessions (FP1 - FP4)
-  if (/\b(?:1st|first)\s*(?:free\s*)?practice\b|\b(?:free\s*)?practice\s*1\b|\bfp\s*1\b/i.test(s)) return 'p1';
-  if (/\b(?:2nd|second)\s*(?:free\s*)?practice\b|\b(?:free\s*)?practice\s*2\b|\bfp\s*2\b/i.test(s)) return 'p2';
-  if (/\b(?:3rd|third)\s*(?:free\s*)?practice\b|\b(?:free\s*)?practice\s*3\b|\bfp\s*3\b/i.test(s)) return 'p3';
-  if (/\b(?:4th|fourth)\s*(?:free\s*)?practice\b|\b(?:free\s*)?practice\s*4\b|\bfp\s*4\b/i.test(s)) return 'p4';
-
-  // 5. Sprint Qualifying / Shootout
-  if (/\bsprint\s*(?:shootout|qualifying)\b|\bsq\s*[1-3]?\b/i.test(s)) {
-    return 'sprint_qualifying';
-  }
-
-  // 6. Sprint (Race)
-  if (/\bsprint(?:\s*race)?\b/i.test(s)) {
-    return 'sprint';
-  }
-
-  // 7. Qualifying
-  if (/\bqualifying\b|\bshootout\b|\bpole\s*position\b/i.test(s)) {
-    return 'qualifying';
-  }
-
-  // 8. Generic Practice
-  if (/\b(?:free\s*)?practice\b/i.test(s)) {
-    return 'practice';
-  }
-
-  // 9. Main Race (Default for motorsport events)
-  return 'race';
+  return extractMotorsportSessionT(s);
 }
 
 /**
@@ -628,15 +544,21 @@ const sourceIdentityKey = (s) => [
 ].join('\u0000');
 
 class MatchAggregator {
-  constructor({ timStreamsProvider, watchFootyProvider, cdnLiveProvider, streamSports99Provider, streamedPkProvider, cacheService, yamlProviders, replayzoneProvider, daddyLiveProvider, teamLogoService, liveTvProvider, damiTvProvider, ppvStProvider, soccerFullProvider, basketballVideoProvider, nflVideoProvider, skTechProvider, fullRacesProvider, hockeyReplaysProvider, mlbLiveProvider, vavooProvider, ak47LiveProvider, leafProvider, leafRecapProvider, scorezoneProvider, pitSportProvider, providerHealthService, broadcasterMatchService } = {}) {
-    this.providers = [timStreamsProvider, streamedPkProvider, watchFootyProvider, cdnLiveProvider, ...(yamlProviders || []), replayzoneProvider, ...(liveTvProvider ? [liveTvProvider] : []), ...(daddyLiveProvider ? [daddyLiveProvider] : []), ...((damiTvProvider && typeof damiTvProvider.isEnabled === 'function' && !damiTvProvider.isEnabled()) ? [] : (damiTvProvider ? [damiTvProvider] : [])), ...(ppvStProvider ? [ppvStProvider] : []), ...(soccerFullProvider ? [soccerFullProvider] : []), ...(basketballVideoProvider ? [basketballVideoProvider] : []), ...(nflVideoProvider ? [nflVideoProvider] : []), ...(skTechProvider ? [skTechProvider] : []), ...(fullRacesProvider ? [fullRacesProvider] : []), ...(hockeyReplaysProvider ? [hockeyReplaysProvider] : []), ...(mlbLiveProvider ? [mlbLiveProvider] : []), ...(vavooProvider ? [vavooProvider] : []), ...(ak47LiveProvider ? [ak47LiveProvider] : []), ...(leafProvider ? [leafProvider] : []), ...(leafRecapProvider ? [leafRecapProvider] : []), ...((scorezoneProvider && typeof scorezoneProvider.isEnabled === 'function' && !scorezoneProvider.isEnabled()) ? [] : (scorezoneProvider ? [scorezoneProvider] : [])), ...(pitSportProvider ? [pitSportProvider] : [])];
+  constructor({ timStreamsProvider, cdnLiveProvider, streamSports99Provider, cacheService, yamlProviders, replayzoneProvider, daddyLiveProvider, teamLogoService, liveTvProvider, damiTvProvider, ppvStProvider, soccerFullProvider, basketballVideoProvider, nflVideoProvider, skTechProvider, fullRacesProvider, hockeyReplaysProvider, mlbLiveProvider, vavooProvider, ak47LiveProvider, scorezoneProvider, pitSportProvider, sportsBiteProvider, sportzxProvider, roxiestreamsProvider, providerHealthService, broadcasterMatchService, movieboxSportsProvider, movieboxTvProvider } = {}) {
+    this.providers = [...((timStreamsProvider && (typeof timStreamsProvider.isEnabled !== 'function' || timStreamsProvider.isEnabled())) ? [timStreamsProvider] : []), cdnLiveProvider, ...(yamlProviders || []), replayzoneProvider, ...(liveTvProvider ? [liveTvProvider] : []), ...(daddyLiveProvider ? [daddyLiveProvider] : []), ...((damiTvProvider && typeof damiTvProvider.isEnabled === 'function' && !damiTvProvider.isEnabled()) ? [] : (damiTvProvider ? [damiTvProvider] : [])), ...(ppvStProvider ? [ppvStProvider] : []), ...(soccerFullProvider ? [soccerFullProvider] : []), ...(basketballVideoProvider ? [basketballVideoProvider] : []), ...(nflVideoProvider ? [nflVideoProvider] : []), ...(skTechProvider ? [skTechProvider] : []), ...(fullRacesProvider ? [fullRacesProvider] : []), ...(hockeyReplaysProvider ? [hockeyReplaysProvider] : []), ...(mlbLiveProvider ? [mlbLiveProvider] : []), ...(vavooProvider ? [vavooProvider] : []), ...(ak47LiveProvider ? [ak47LiveProvider] : []), ...((scorezoneProvider && typeof scorezoneProvider.isEnabled === 'function' && !scorezoneProvider.isEnabled()) ? [] : (scorezoneProvider ? [scorezoneProvider] : [])), ...((pitSportProvider && (typeof pitSportProvider.isEnabled !== 'function' || pitSportProvider.isEnabled())) ? [pitSportProvider] : []), ...(sportsBiteProvider ? [sportsBiteProvider] : []), ...(sportzxProvider ? [sportzxProvider] : []), ...(roxiestreamsProvider ? [roxiestreamsProvider] : []), ...(movieboxSportsProvider ? [movieboxSportsProvider] : []), ...(movieboxTvProvider ? [movieboxTvProvider] : [])];
+    this.timStreamsProvider = timStreamsProvider;
+    this.pitSportProvider = pitSportProvider;
     this.streamSports99Provider = streamSports99Provider;
     this.cacheService = cacheService;
     this.teamLogoService = teamLogoService;
     this.providerHealthService = providerHealthService;
     this.vavooProvider = vavooProvider;
     this.broadcasterMatchService = broadcasterMatchService;
-    if (this.providerHealthService) this.providerHealthService.registerProviders(this.providers);
+    if (this.providerHealthService) {
+      this.providerHealthService.registerProviders([
+        ...this.providers
+      ]);
+    }
   }
 
   _extractMotorsportSeries(title, league) {
@@ -665,7 +587,7 @@ class MatchAggregator {
       if (!match || !Array.isArray(match.sources) || match.sources.length === 0) continue;
       // Do not inject into 24/7 channels or VOD replays
       if (match.category === 'networks' || match.rawCategory === '24/7 TV Channels' || String(match.id || '').includes('_ch_')) continue;
-      if (match.isReplay || (match.id && (match.id.startsWith('rz_') || match.id.startsWith('bv_') || match.id.startsWith('nfl_') || match.id.startsWith('sf_') || match.id.startsWith('fr_') || match.id.startsWith('hr_') || match.id.startsWith('leaf_recap_')))) continue;
+      if (match.isReplay || (match.id && (match.id.startsWith('rz_') || match.id.startsWith('bv_') || match.id.startsWith('nfl_') || match.id.startsWith('sf_') || match.id.startsWith('fr_') || match.id.startsWith('hr_')))) continue;
 
       // Retain the source's country context alongside its broadcaster name.
       const candidates = [];
@@ -722,7 +644,8 @@ class MatchAggregator {
           existingVavooUrls.add(vavooSource.id);
           match.sources.push(vavooSource);
           injectedForThisMatch++;
-          if (injectedForThisMatch >= 8) break; // Allow up to 8 broadcast feeds per match across regions
+          const maxVavoo = Number(process.env.VAVOO_INJECTION_CAP || 6);
+          if (injectedForThisMatch >= maxVavoo) break; // Allow up to 6 broadcast feeds per match across regions
         }
       }
 
@@ -745,7 +668,7 @@ class MatchAggregator {
     const id = e && e.id != null ? String(e.id) : '';
     const isChannel = Boolean(
       (e && (e.category === 'networks' || e.rawCategory === '24/7 TV Channels' || String(e.id || '').includes('_ch_'))) ||
-      id.startsWith('dlv_ch_') || id.startsWith('cdn_ch_') || id.startsWith('sktech_ch_') || id.startsWith('vavoo_ch_') || id.startsWith('scorezone_ch_')
+      id.startsWith('dlv_ch_') || id.startsWith('cdn_ch_') || id.startsWith('sktech_ch_') || id.startsWith('vavoo_ch_') || id.startsWith('scorezone_ch_') || id.startsWith('ts_ch_')
     );
     const title = e && e.title ? canonicalizeAge(_foldText(e.title)) : '';
     // Fold the title ONCE and thread the folded + lowercased forms through
@@ -812,9 +735,15 @@ class MatchAggregator {
     }
 
     const date = _parseEventDate(e && e.date);
-    const isReplay = !isChannel && ((e && e.status === 'finished') || id.startsWith('rz_') || id.startsWith('bv_') || id.startsWith('nfl_') || id.startsWith('sf_') || id.startsWith('livetv_') || id.startsWith('fr_') || id.startsWith('hr_') || id.startsWith('leaf_recap_'));
+    const isReplay = !isChannel && ((e && e.status === 'finished') || id.startsWith('rz_') || id.startsWith('bv_') || id.startsWith('nfl_') || id.startsWith('sf_') || id.startsWith('livetv_') || id.startsWith('fr_') || id.startsWith('hr_'));
     const teams = extractedTeams || fallbackTeams;
     const tokens = new Set(_tokenizeF(normalized).filter(w => { const n = Number(w); return !(n >= 2000 && n <= 2100); }));
+    const motorsportClaim = (!isChannel && !isReplay && isMotorsport)
+      ? getScheduledMotorsportClaim(e, titleLower, leagueLower)
+      : null;
+    const motorsportBucketKey = (motorsportClaim && motorsportClaim.venueKey && motorsportClaim.kickoffMs)
+      ? `${motorsportClaim.venueKey}\u0000${motorsportClaim.kickoffMs}`
+      : null;
 
     return {
       id,
@@ -834,6 +763,10 @@ class MatchAggregator {
       // motorsport (_sameEventPre guard 3b), so non-motorsport rows carry the
       // placeholder and skip the session regex battery as well.
       motorsportSession: (isChannel || !isMotorsport) ? 'race' : _extractMotorsportSessionT(titleLower),
+      motorsportClaim,
+      motorsportBucketKey,
+      resolvedMotorsport: null,
+      motorsportBucketAmbiguous: false,
       // Extract digits from the NORMALIZED form so compound tokens like
       // "formulaone" don't leave a stray "1". Strip 4-digit calendar years
       // and day numbers following month names (e.g. October 15) so date
@@ -945,6 +878,25 @@ class MatchAggregator {
       if (p1.motorsportSeries !== p2.motorsportSeries && p1.motorsportSeries !== 'other' && p2.motorsportSeries !== 'other') {
         return false;
       }
+      if (p1.motorsportClaim && p2.motorsportClaim) {
+        if (p1.motorsportClaim.series && p2.motorsportClaim.series && p1.motorsportClaim.series !== p2.motorsportClaim.series) {
+          return false;
+        }
+        if (p1.motorsportClaim.session && p2.motorsportClaim.session && p1.motorsportClaim.session !== p2.motorsportClaim.session) {
+          return false;
+        }
+      }
+      // 3a-bis. Uniquely resolved scheduled motorsport bucket match
+      if (
+        p1.resolvedMotorsport &&
+        p2.resolvedMotorsport &&
+        p1.resolvedMotorsport.venueKey === p2.resolvedMotorsport.venueKey &&
+        p1.resolvedMotorsport.kickoffMs === p2.resolvedMotorsport.kickoffMs &&
+        p1.resolvedMotorsport.series === p2.resolvedMotorsport.series &&
+        p1.resolvedMotorsport.session === p2.resolvedMotorsport.session
+      ) {
+        return true;
+      }
       // 3b. Session isolation: distinct sessions never merge
       if (p1.motorsportSession !== p2.motorsportSession) {
         return false;
@@ -984,7 +936,11 @@ class MatchAggregator {
     // Digit signatures must agree: "beIN 1" vs "beIN 2", "Court 13" vs "Court 7"
     // are different channels/events even when the words are identical.
     if (!isMoto1 && !isMoto2) {
-      if (p1.digits !== p2.digits) return false;
+      if (!p1.teams && !p2.teams) {
+        if (p1.digits !== p2.digits) return false;
+      } else if (p1.digits && p2.digits && p1.digits !== p2.digits) {
+        return false;
+      }
     }
 
     // 6a. One fixture + one channel-like listing: the channel-like tokens must be
@@ -1002,6 +958,11 @@ class MatchAggregator {
     // 6c. Motorsport specific fallback: Formula 1, MotoGP, NASCAR, etc.
     // e.g. "RACE - F1 2026 - Singapore Grand Prix Full Race Replay" vs "Formula 1 Singapore Grand Prix 2026 Race Replay"
     if (isMoto1 && isMoto2) {
+      if ((p1.motorsportBucketAmbiguous || p2.motorsportBucketAmbiguous) &&
+          (p1.motorsportSeries === 'other' || p2.motorsportSeries === 'other') &&
+          p1.motorsportSeries !== p2.motorsportSeries) {
+        return false;
+      }
       const isGrandPrix = (t) => t.has('grandprix') || t.has('gp') || t.has('formulaone') || t.has('formulatwo') || t.has('formulathree') || t.has('formulafour') || t.has('formulae') || t.has('motogp') || t.has('moto2') || t.has('moto3') || t.has('nascar') || t.has('rally') || t.has('indycar') || t.has('dtm') || t.has('wsbk') || t.has('superbike');
       if ((isGrandPrix(p1.tokens) || p1.motorsportSeries !== 'other') && (isGrandPrix(p2.tokens) || p2.motorsportSeries !== 'other')) {
         const specificShared = [...p1.tokens].filter(x => p2.tokens.has(x) && !MOTORSPORT_GENERICS.has(x) && isNaN(x));
@@ -1029,138 +990,6 @@ class MatchAggregator {
     const union = p1.tokens.size + p2.tokens.size - common;
     if (union > 0 && common / union >= 0.75) return true;
     return false;
-  }
-
-  /**
-   * Leaf only. Which catalog cards should carry Leaf sources right now?
-   *
-   * Deliberately takes NO provider argument. This is not a generic overlay
-   * mechanism: every other provider's catalog participation stays in the full
-   * sync, and giving this path a second tenant would put an unreviewed write
-   * surface next to theirs for no benefit. The source key is fixed by
-   * LiveOverlayService.OVERLAY_SOURCE and the merge side refuses to emit
-   * anything else, so widening this is a code change, not a config change.
-   *
-   * This is the read half of the feature. It never writes the catalog: it
-   * returns `matchId -> leaf sources[]` for the handful of fixtures Leaf is
-   * publishing, and the caller decides what to persist.
-   *
-   * Cost matters (this runs on a short cadence): the catalog is filtered to a
-   * narrow kickoff window BEFORE any _precompute call, because _precompute is
-   * the regex-heavy normaliser and matching 1-5 incoming fixtures must not pay
-   * for 16k catalog rows.
-   *
-   * `ok` is not "did we get rows": it is "did the provider prove it answered".
-   * LeafProvider answers [] both after a thrown request and for a quiet live
-   * schedule, and a wholesale snapshot replace must not treat those the same
-   * (see LeafProvider.lastCatalogOk).
-   *
-   * @returns {Promise<{ok: boolean, reason: string, fetched: number, matched: number, map: Map<string, Array>}>}
-   */
-  async buildLiveOverlay() {
-    const result = (ok, reason, extra = {}) => ({
-      ok, reason, fetched: 0, matched: 0, map: new Map(), ...extra
-    });
-    const wanted = LEAF_OVERLAY_SOURCE;
-    // Key on sourceName first: the display name is capitalised ('Leaf') and
-    // would never match a lowercase selector.
-    const provider = (this.providers || []).find((p) => {
-      if (!p) return false;
-      const key = p.sourceName || p.name;
-      return typeof key === 'string' && key.toLowerCase() === wanted;
-    });
-    if (!provider || typeof provider.getMatches !== 'function') return result(false, 'provider-missing');
-    // Unconfigured providers answer [] and look exactly like "nothing live".
-    // Never let one clear a snapshot it cannot vouch for.
-    if (provider.configured === false) return result(false, 'provider-unconfigured');
-
-    let incoming = [];
-    try {
-      incoming = await provider.getMatches();
-    } catch (err) {
-      return result(false, 'fetch-failed', { error: err && err.message });
-    }
-    const ok = provider.lastCatalogOk === true;
-    if (!Array.isArray(incoming) || incoming.length === 0) {
-      return result(ok, ok ? 'empty' : 'empty-unverified');
-    }
-
-    const cacheService = this.cacheService;
-    const current = cacheService
-      ? ((cacheService.getMatchesReadOnly ? cacheService.getMatchesReadOnly() : cacheService.getMatches()) || [])
-      : [];
-    if (!Array.isArray(current) || current.length === 0) {
-      return result(ok, 'catalog-empty', { fetched: incoming.length });
-    }
-
-    const now = Date.now();
-    const candidates = [];
-    for (const m of current) {
-      if (!m || !m.id) continue;
-      const kickoff = _parseEventDate(m.date);
-      if (kickoff > 0) {
-        if (Math.abs(kickoff - now) > LIVE_OVERLAY_WINDOW_MS) continue;
-      } else if (String(m.status || '').toLowerCase() !== 'live') {
-        // Undated and not marked live: 24/7 channels and undated archive rows.
-        continue;
-      }
-      candidates.push(m);
-    }
-    if (candidates.length === 0) {
-      return result(ok, 'no-candidates', { fetched: incoming.length });
-    }
-
-    // Exact id/alias hits skip the comparison entirely. Built over candidates
-    // only: a row outside the window is not the fixture being published.
-    const byId = new Map();
-    for (const m of candidates) {
-      byId.set(String(m.id), m);
-      if (Array.isArray(m.aliasIds)) {
-        for (const alias of m.aliasIds) {
-          if (alias == null || alias === '') continue;
-          const key = String(alias);
-          if (!byId.has(key)) byId.set(key, m);
-        }
-      }
-    }
-    const candidatePres = candidates.map((m) => this._precompute(m));
-
-    const map = new Map();
-    let matched = 0;
-
-    for (const providerMatch of incoming) {
-      if (!providerMatch || !Array.isArray(providerMatch.sources) || providerMatch.sources.length === 0) continue;
-      const sources = providerMatch.sources.filter((s) => s && String(s.source || '').toLowerCase() === wanted);
-      if (sources.length === 0) continue;
-
-      let target = null;
-      for (const id of [providerMatch.id, ...(Array.isArray(providerMatch.aliasIds) ? providerMatch.aliasIds : [])]) {
-        if (id == null || id === '') continue;
-        const hit = byId.get(String(id));
-        if (hit) { target = hit; break; }
-      }
-      if (!target) {
-        const incomingPre = this._precompute(providerMatch);
-        for (let i = 0; i < candidatePres.length; i++) {
-          if (this._sameEventPre(candidatePres[i], incomingPre)) { target = candidates[i]; break; }
-        }
-      }
-      if (!target) continue;
-
-      const targetId = String(target.id);
-      const list = map.get(targetId) || [];
-      for (const src of sources) {
-        const id = src.id == null ? '' : String(src.id);
-        if (!id) continue;
-        if (list.some((s) => s.id === id)) continue;
-        list.push({ source: wanted, id, ...(src.name ? { name: String(src.name) } : {}) });
-      }
-      if (list.length === 0) continue;
-      map.set(targetId, list);
-      matched++;
-    }
-
-    return { ok, reason: 'ok', fetched: incoming.length, matched, map };
   }
 
   /** Public API preserved: decision on raw matches (computes pre on the fly). */
@@ -1263,8 +1092,9 @@ class MatchAggregator {
     }
   }
 
-  async syncMatches() {
-    console.log('[MatchAggregator] Fetching from all providers...');
+  async syncMatches(options = {}) {
+    const forceReplays = typeof options === 'boolean' ? options : Boolean(options && options.forceReplays);
+    console.log('[MatchAggregator] Fetching from all providers...' + (forceReplays ? ' (forceReplays=true)' : ''));
     if (this.providerHealthService) this.providerHealthService.startSync();
     const finalMatches = [];
     const finalPres = []; // precomputed identity for each accepted match
@@ -1276,7 +1106,7 @@ class MatchAggregator {
     const finalAliasSets = [];
     const categoryBuckets = new Map(); // normalized sport category -> array of finalMatches indices
 
-    // Index previous sync kickoff dates to resolve dateless scrapes (e.g. highfly/leaf, ak47 playlists)
+    // Index previous sync kickoff dates to resolve dateless scrapes (e.g. ak47 playlists)
     const prevDateMap = new Map();
     try {
       // Pure reads below — the read-only snapshot avoids a full-catalog clone.
@@ -1307,6 +1137,30 @@ class MatchAggregator {
     //    discrete events query this to test ONLY the candidate matches sharing
     //    at least 1-2 content words, dropping comparison time from O(N^2) to O(N).
     const tokenIndex = new Map(); // token -> Set of finalMatches indices
+    const motorsportBucketIndex = new Map(); // `${venueKey}\0${kickoffMs}` -> finalMatches index
+    const precomputedFresh = new WeakMap(); // match -> precomputed object from full-batch pass
+
+    const reconcileFreshMatchDate = (match) => {
+      if ((!match.date || match.date === '0' || match.date === 0) && this._precompute(match).replayClaims.length === 0) {
+        if (prevDateMap.has(match.id)) {
+          match.date = prevDateMap.get(match.id);
+        } else if (Array.isArray(match.aliasIds)) {
+          for (const aid of match.aliasIds) {
+            if (prevDateMap.has(aid)) {
+              match.date = prevDateMap.get(aid);
+              break;
+            }
+          }
+        } else {
+          const tsMatch = String(match.id).match(/[-_](1\d{9}|1\d{12})$/);
+          if (tsMatch) {
+            const tsVal = Number(tsMatch[1]);
+            const epochMs = tsMatch[1].length === 10 ? tsVal * 1000 : tsVal;
+            if (epochMs > 0 && Number.isFinite(epochMs)) match.date = String(epochMs);
+          }
+        }
+      }
+    };
 
     // The merge scan is O(incoming x accepted). At production scale one
     // provider's rows used to land as a single ~200ms synchronous block on the
@@ -1325,32 +1179,11 @@ class MatchAggregator {
           if (!match.id || !match.title) continue;
           if (!match.sources || !Array.isArray(match.sources) || match.sources.length === 0) continue;
 
-          // Reconcile missing kickoff dates from previous sync cache or embedded ID timestamps
-          // Replay display dates (e.g. today's date for an undated archive)
-          // are not evidence of its fixture date on a fresh provider refresh.
-          // Keep ordinary live-source kickoff recovery, but leave replay
-          // identity to its original claims or explicit title/calendar data.
-          if ((!match.date || match.date === '0' || match.date === 0) && this._precompute(match).replayClaims.length === 0) {
-            if (prevDateMap.has(match.id)) {
-              match.date = prevDateMap.get(match.id);
-            } else if (Array.isArray(match.aliasIds)) {
-              for (const aid of match.aliasIds) {
-                if (prevDateMap.has(aid)) {
-                  match.date = prevDateMap.get(aid);
-                  break;
-                }
-              }
-            } else {
-              const tsMatch = String(match.id).match(/[-_](1\d{9}|1\d{12})$/);
-              if (tsMatch) {
-                const tsVal = Number(tsMatch[1]);
-                const epochMs = tsMatch[1].length === 10 ? tsVal * 1000 : tsVal;
-                if (epochMs > 0 && Number.isFinite(epochMs)) match.date = String(epochMs);
-              }
-            }
+          if (!precomputedFresh.has(match)) {
+            reconcileFreshMatchDate(match);
           }
 
-        const pre = this._precompute(match);
+        const pre = precomputedFresh.get(match) || this._precompute(match);
         // Fresh calendar replays already trust an explicit validated title day
         // for identity. Use that same day for sorting, filtering and retention,
         // rather than retaining a contradictory upstream day or today's display
@@ -1405,6 +1238,14 @@ class MatchAggregator {
             candidateIdx = channelNormIndex.get(pre.norm);
           }
           if (candidateIdx !== -1 && this._sameEventPre(finalPres[candidateIdx], pre)) {
+            idx = candidateIdx;
+          }
+        }
+
+        // 2b. Fast O(1) Resolved Scheduled Motorsport Bucket Lookup
+        if (idx === -1 && pre.resolvedMotorsport && pre.motorsportBucketKey) {
+          const candidateIdx = motorsportBucketIndex.get(pre.motorsportBucketKey);
+          if (candidateIdx !== undefined && this._sameEventPre(finalPres[candidateIdx], pre)) {
             idx = candidateIdx;
           }
         }
@@ -1534,6 +1375,10 @@ class MatchAggregator {
             }
           }
 
+          if (pre.resolvedMotorsport && pre.motorsportBucketKey) {
+            motorsportBucketIndex.set(pre.motorsportBucketKey, newIdx);
+          }
+
           const normCat = this._normalizeCategory(match.category) || 'other';
           if (!categoryBuckets.has(normCat)) categoryBuckets.set(normCat, []);
           categoryBuckets.get(normCat).push(newIdx);
@@ -1606,14 +1451,9 @@ class MatchAggregator {
         }
 
         // Reconcile kickoff date: if existing date is missing or 0, adopt incoming date.
-        // Also prefer high-precision epoch ms from dedicated event providers (e.g. streamedpk)
-        // over coarse dates.
         const existingDateMs = _parseEventDate(existing.date);
         const incomingDateMs = _parseEventDate(match.date);
         if ((!existingDateMs || existingDateMs <= 0) && incomingDateMs > 0) {
-          existing.date = match.date;
-          finalPres[idx].date = incomingDateMs;
-        } else if (existingDateMs > 0 && incomingDateMs > 0 && match.sources && match.sources.some(s => s.source === 'streamedpk')) {
           existing.date = match.date;
           finalPres[idx].date = incomingDateMs;
         }
@@ -1621,8 +1461,23 @@ class MatchAggregator {
         // Canonical naming: prefer a team-vs-team fixture title over a
         // channel-like listing title, so the merged event keeps the most
         // informative name regardless of which provider arrived first.
-        // Never overwrite motorsport titles with incoming secondary titles.
-        if (!existing._titleIsFixture && pre.teams && pre.motorsportSeries === 'other' && existing.category !== 'motorsport') {
+        // Never overwrite motorsport titles with incoming secondary titles,
+        // except when an inferred motorsport merge promotes a session-specific
+        // title over one without an explicit session.
+        if (pre.resolvedMotorsport && finalPres[idx].resolvedMotorsport) {
+          if (!finalPres[idx].motorsportClaim?.session && pre.motorsportClaim?.session) {
+            existing.title = match.title;
+            if (!existing.league && match.league) existing.league = match.league;
+            finalPres[idx] = {
+              ...pre,
+              id: existing.id,
+              date: _parseEventDate(existing.date) || pre.date
+            };
+          }
+          if (finalPres[idx].motorsportSeries === 'other' && pre.resolvedMotorsport.series) {
+            finalPres[idx].motorsportSeries = pre.resolvedMotorsport.series;
+          }
+        } else if (!existing._titleIsFixture && pre.teams && pre.motorsportSeries === 'other' && existing.category !== 'motorsport') {
           existing.title = match.title;
           existing._titleIsFixture = true;
           finalPres[idx] = pre;
@@ -1665,8 +1520,9 @@ class MatchAggregator {
     // Re-scraping mirrors and archive pages on every server restart
     // or sync burns significant CPU, network, and RAM. Reuse cached replays if they
     // were synced within the last 12 hours.
-    const REPLAY_PROVIDERS = new Set(['replayzone', 'livetv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive', 'leaf_recap']);
-    const REPLAY_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
+    const REPLAY_PROVIDERS = new Set(['replayzone', 'livetv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive']);
+    const REPLAY_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours for heavy mirrors
+    const FAST_REPLAY_SYNC_INTERVAL_MS = 60 * 60 * 1000; // 1 hour for lightweight scrapers (SoccerFull)
 
     const previousRO = (this.cacheService && typeof this.cacheService.getMatchesReadOnly === 'function')
       ? (this.cacheService.getMatchesReadOnly() || [])
@@ -1714,7 +1570,7 @@ class MatchAggregator {
       }
     }
 
-    const isReplayFresh = previousReplays.length > 0 && this.lastReplaySync && (Date.now() - this.lastReplaySync < REPLAY_SYNC_INTERVAL_MS);
+    const isReplayFresh = !forceReplays && previousReplays.length > 0 && this.lastReplaySync && (Date.now() - this.lastReplaySync < REPLAY_SYNC_INTERVAL_MS);
 
     if (isReplayFresh) {
       console.log(`[MatchAggregator] Reusing ${previousReplays.length} cached replay events (synced ${Math.round((Date.now() - this.lastReplaySync) / 60000)}m ago; 12h cadence).`);
@@ -1739,18 +1595,28 @@ class MatchAggregator {
       const name = p.sourceName || p.name || '';
       // Only skip replay provider if it was already present in fresh cache
       if (REPLAY_PROVIDERS.has(name) && isReplayFresh && (cachedProviderCounts.get(name) || 0) > 0) {
+        if (name === 'soccerfull') {
+          const sfFresh = !forceReplays && this.lastSoccerFullSync && (Date.now() - this.lastSoccerFullSync < FAST_REPLAY_SYNC_INTERVAL_MS);
+          if (!sfFresh) return true; // Scrape SoccerFull if older than 1 hour or forced
+        }
         return false;
       }
       return true;
     });
 
+    const freshBatches = [];
     if (process.env.LOW_MEMORY_MODE === 'true') {
       // Memory-safe sequential fetching (Alwaysdata)
       for (const p of providersToQuery) {
         try {
           const providerMatches = await this._fetchProviderMatches(p);
           if (Array.isArray(providerMatches) && providerMatches.length > 0) anyProviderSucceeded = true;
-          await processProviderMatches(providerMatches);
+          if (p && (p.sourceName === 'soccerfull' || p.name === 'soccerfull')) {
+            this.lastSoccerFullSync = Date.now();
+          }
+          if (Array.isArray(providerMatches) && providerMatches.length > 0) {
+            freshBatches.push(providerMatches);
+          }
         } catch (err) {
           console.error(`[MatchAggregator] Provider fetch failed:`, err.message);
         }
@@ -1789,11 +1655,68 @@ class MatchAggregator {
         const promiseResult = results[index];
         if (promiseResult.status === 'fulfilled') {
           if (Array.isArray(promiseResult.value) && promiseResult.value.length > 0) anyProviderSucceeded = true;
-          await processProviderMatches(promiseResult.value);
+          const p = providersToQuery[index];
+          if (p && (p.sourceName === 'soccerfull' || p.name === 'soccerfull')) {
+            this.lastSoccerFullSync = Date.now();
+          }
+          if (Array.isArray(promiseResult.value) && promiseResult.value.length > 0) {
+            freshBatches.push(promiseResult.value);
+          }
         } else {
           console.error(`[MatchAggregator] Provider ${index} failed:`, promiseResult.reason);
         }
       }
+    }
+
+    // Build scheduled motorsport bucket summaries across the entire fresh-provider
+    // batch before sequential merge so provider order or partial bridges never
+    // settle ambiguity prematurely.
+    const motorsportBuckets = new Map();
+    const freshMotorsportPres = [];
+    for (const batch of freshBatches) {
+      for (const match of batch) {
+        if (!match || !match.id || !match.title) continue;
+        if (!match.sources || !Array.isArray(match.sources) || match.sources.length === 0) continue;
+        reconcileFreshMatchDate(match);
+        const pre = this._precompute(match);
+        precomputedFresh.set(match, pre);
+        if (pre.motorsportBucketKey) {
+          let bucket = motorsportBuckets.get(pre.motorsportBucketKey);
+          if (!bucket) {
+            bucket = { seriesSet: new Set(), sessionSet: new Set() };
+            motorsportBuckets.set(pre.motorsportBucketKey, bucket);
+          }
+          if (pre.motorsportClaim.series) bucket.seriesSet.add(pre.motorsportClaim.series);
+          if (pre.motorsportClaim.session) bucket.sessionSet.add(pre.motorsportClaim.session);
+          freshMotorsportPres.push(pre);
+        }
+      }
+    }
+
+    for (const bucket of motorsportBuckets.values()) {
+      bucket.resolvedSeries = bucket.seriesSet.size === 1 ? bucket.seriesSet.values().next().value : null;
+      bucket.resolvedSession = bucket.sessionSet.size === 1 ? bucket.sessionSet.values().next().value : null;
+      bucket.resolved = Boolean(bucket.resolvedSeries && bucket.resolvedSession);
+      bucket.ambiguous = bucket.seriesSet.size > 1 || bucket.sessionSet.size > 1;
+    }
+
+    for (const pre of freshMotorsportPres) {
+      const bucket = motorsportBuckets.get(pre.motorsportBucketKey);
+      if (!bucket) continue;
+      if (bucket.resolved) {
+        pre.resolvedMotorsport = {
+          series: bucket.resolvedSeries,
+          session: bucket.resolvedSession,
+          venueKey: pre.motorsportClaim.venueKey,
+          kickoffMs: pre.motorsportClaim.kickoffMs
+        };
+      } else if (bucket.ambiguous) {
+        pre.motorsportBucketAmbiguous = true;
+      }
+    }
+
+    for (const batch of freshBatches) {
+      await processProviderMatches(batch);
     }
 
     const now = Date.now();
@@ -1801,6 +1724,10 @@ class MatchAggregator {
     const TRENDING_KEYWORDS = ['bein', 'real madrid', 'barcelona', 'manchester', 'arsenal', 'liverpool', 'chelsea', 'bayern', 'psg', 'lakers', 'warriors', 'mcgregor', 'super bowl', 'champions league', 'el clasico', 'f1', 'formula 1', 'grand prix'];
 
     finalMatches.forEach(match => {
+      // Replays are past fixtures; do not artificially inject live trending flags onto them
+      if (match.status === 'finished' || match.status === 'ended') {
+        return;
+      }
       const titleLower = match.title.toLowerCase();
 
       // Parse kickoff date (default to 0 if none provided, assume live)
@@ -1844,12 +1771,13 @@ class MatchAggregator {
       // retention window instead of an open-ended exemption.
       const expiryWindowMs = 24 * 3600 * 1000;
       const replayExpiryWindowMs = REPLAY_RETENTION_DAYS * 24 * 3600 * 1000;
-      const isReplayZone = match.sources && match.sources.some(s => s && (REPLAY_PROVIDERS.has(s.source) || s.source === 'replayzone' || s.source === 'livetv' || s.source === 'soccerfull' || s.source === 'basketballvideo' || s.source === 'nflvideo' || s.source === 'fullraces' || s.source === 'hockeyreplays' || s.source === 'mlblive' || s.source === 'leaf_recap'));
+      const isReplayZone = match.sources && match.sources.some(s => s && (REPLAY_PROVIDERS.has(s.source) || s.source === 'replayzone' || s.source === 'livetv' || s.source === 'soccerfull' || s.source === 'basketballvideo' || s.source === 'nflvideo' || s.source === 'fullraces' || s.source === 'hockeyreplays' || s.source === 'mlblive'));
       const windowMs = isReplayZone ? replayExpiryWindowMs : expiryWindowMs;
       return now <= kickoff + windowMs;
     });
 
     console.log(`[MatchAggregator] Sync complete. Merged ${activeMatches.length} active events.`);
+
     // ── Provider carry-forward ──────────────────────────────────────────────
     // The cache below is written whenever ANY provider succeeded, so a single
     // provider that blips silently loses every one of its rows. DaddyLive is the
@@ -1876,7 +1804,9 @@ class MatchAggregator {
     //   3 past-in-retention kickoff already passed but still inside 24h window
     // Entries within each priority tier retain their original relative order (stable sort).
     try {
-      const CARRY_FORWARD_PROVIDERS = ['daddylive', 'leaf', 'pitsport'];
+      const isPitSportActive = this.providers.some((p) =>
+        p && (p.sourceName === 'pitsport' || p.name === 'PitSport') && (typeof p.isEnabled !== 'function' || p.isEnabled()));
+      const CARRY_FORWARD_PROVIDERS = ['daddylive', ...(isPitSportActive ? ['pitsport'] : [])];
       const configuredCarryMax = Number(process.env.CARRY_FORWARD_MAX || 600);
       const CARRY_FORWARD_MAX = Number.isFinite(configuredCarryMax) ? Math.max(0, Math.trunc(configuredCarryMax)) : 0;
       const nowForCarry = Date.now();
@@ -1922,24 +1852,13 @@ class MatchAggregator {
         const scheduleBrokeFor = (srcName) => this.providers.some((p) =>
           p && p.sourceName === srcName && p.lastScheduleOk === false);
 
-        // PitSport can legitimately have no active home events. Unlike the
-        // older DaddyLive/Leaf policy, only a confirmed failed PitSport fetch
-        // may resurrect a prior fixture from the bounded 24h snapshot.
+        // PitSport can legitimately have no active home events.
         if (provider === 'pitsport' && !scheduleBrokeFor(provider)) continue;
 
-        // Leaf's live catalog is authoritative even when it is empty. Only a
-        // failed/unverified fetch may retain its previous sources.
-        const leafCatalogOk = provider === 'leaf'
-          ? this.providers.find((p) => p && p.sourceName === 'leaf')?.lastCatalogOk
-          : undefined;
-        if (leafCatalogOk === true) continue;
-
-        if (usedProvider(provider) && !scheduleBrokeFor(provider) && leafCatalogOk !== false) continue; // provider answered fully; nothing to carry
+        if (usedProvider(provider) && !scheduleBrokeFor(provider)) continue; // provider answered fully; nothing to carry
 
         if (scheduleBrokeFor(provider)) {
           console.warn(`[MatchAggregator] ${provider} schedule fetch failed this sync; carrying forward its previous entries.`);
-        } else if (leafCatalogOk === false) {
-          console.warn('[MatchAggregator] leaf catalog fetch failed this sync; carrying forward its previous entries.');
         }
 
         // Priority is pure per-entry data: decorate once (Schwartzian transform)
@@ -1947,7 +1866,7 @@ class MatchAggregator {
         // the O(N log N) comparator calls.
         const _priority = (m) => {
           const rawDate = m.date;
-          const isChannelOrNetwork = m.category === 'networks' || Boolean(m.isChannel) || Boolean(m.is247) || (typeof m.id === 'string' && (m.id.startsWith('cdn_ch_') || m.id.startsWith('dlv_ch_') || m.id.startsWith('sktech_ch_') || m.id.startsWith('vavoo_ch_') || m.id.startsWith('scorezone_ch_')));
+          const isChannelOrNetwork = m.category === 'networks' || Boolean(m.isChannel) || Boolean(m.is247) || (typeof m.id === 'string' && (m.id.startsWith('cdn_ch_') || m.id.startsWith('dlv_ch_') || m.id.startsWith('sktech_ch_') || m.id.startsWith('vavoo_ch_') || m.id.startsWith('scorezone_ch_') || m.id.startsWith('ts_ch_')));
           const isEvergreen = isChannelOrNetwork && (rawDate == null || rawDate === '' || /^0+$/.test(String(rawDate).trim()));
           if (isEvergreen) return { bucket: 2, kickoff: 0 };
           const kickoff = _parseEventDate(rawDate);
@@ -1969,7 +1888,7 @@ class MatchAggregator {
           // the sentinel explicitly, exactly as catalog.getKickoff does, and only
           // then consult the parser.
           const rawDate = m.date;
-          const isChannelOrNetwork = m.category === 'networks' || Boolean(m.isChannel) || Boolean(m.is247) || (typeof m.id === 'string' && (m.id.startsWith('cdn_ch_') || m.id.startsWith('dlv_ch_') || m.id.startsWith('sktech_ch_') || m.id.startsWith('vavoo_ch_') || m.id.startsWith('scorezone_ch_')));
+          const isChannelOrNetwork = m.category === 'networks' || Boolean(m.isChannel) || Boolean(m.is247) || (typeof m.id === 'string' && (m.id.startsWith('cdn_ch_') || m.id.startsWith('dlv_ch_') || m.id.startsWith('sktech_ch_') || m.id.startsWith('vavoo_ch_') || m.id.startsWith('scorezone_ch_') || m.id.startsWith('ts_ch_')));
           const isEvergreen = isChannelOrNetwork && (rawDate == null || rawDate === '' || /^0+$/.test(String(rawDate).trim()));
           if (isEvergreen) return true;
           const kickoff = _parseEventDate(rawDate);
@@ -2047,6 +1966,19 @@ class MatchAggregator {
       }
     } catch (carryErr) {
       console.error('[MatchAggregator] Provider carry-forward failed:', carryErr.message);
+    }
+
+    // Observability only: say which previously-live fixtures vanished this sync.
+    try {
+      if (process.env.LIVE_DROP_LOG !== '0') {
+        const prevRows = (this.cacheService && typeof this.cacheService.getMatchesReadOnly === 'function')
+          ? (this.cacheService.getMatchesReadOnly() || []) : [];
+        const report = findDroppedLiveFixtures(prevRows, activeMatches, { now: Date.now(), parseDate: _parseEventDate });
+        for (const row of report.rows) console.log(formatDropLine(row));
+        if (report.total > report.rows.length) console.log(`[LiveDrop] ...and ${report.total - report.rows.length} more (total=${report.total})`);
+      }
+    } catch (dropErr) {
+      console.warn('[MatchAggregator] live-drop report failed:', dropErr.message);
     }
 
     if (anyProviderSucceeded) {

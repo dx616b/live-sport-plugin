@@ -29,7 +29,8 @@ function sharedScenario(body) {
           call.status = data.status; call.ttlMs = data.ttlMs;
           call.hasRetryHint = data.streams.some(row => Object.hasOwn(row, DIRECT_RETRY_HINT));
           result = cacheSet(target, data.streams, data.ttlMs, data.status, data.ownerToken);
-        } else if (options.method === 'DELETE') result = cacheDelete(target, url.searchParams.get('ownerToken'));
+        } else if (options.method === 'PATCH') result = cacheDelete(target, undefined, url.searchParams.get('revision') || '');
+        else if (options.method === 'DELETE') result = cacheDelete(target, url.searchParams.get('ownerToken'));
         else result = cacheGet(target);
         return { ok: true, json: async () => result };
       } };

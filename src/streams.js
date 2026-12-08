@@ -2,44 +2,84 @@ const container = require('./container');
 const ChannelCountryService = require('./services/ChannelCountryService');
 const ChannelIdentityService = require('./services/ChannelIdentityService');
 const { withRetry, isTransientStatus, isTransientError, createAttemptTimeoutError } = require('./services/retry');
+const { mapWithConcurrency } = require('./services/BoundedMap');
+const { probeBitrate } = require('./services/StreamBitrateProbe');
 const { createDeferredResolution, inconclusiveErrorReason, markInconclusiveStreams,
-  inconclusiveStreamsReason } = require('./services/StreamResolutionOutcome');
+  inconclusiveStreamsReason, markPartialStreams } = require('./services/StreamResolutionOutcome');
 const { resolveSegmentUrl } = require('./services/HlsRewriteService');
-const { parseLanguagePriority, compareStreams, canonicalLanguage } = require('./services/LanguagePriorityService');
+const { ENGLISH, parseSelectedLanguages, parseLanguagePriority, compareStreams, canonicalLanguage, hasExplicitLanguage } = require('./services/LanguagePriorityService');
 const { BASE_URL } = require('./config');
 const { performance } = require('perf_hooks');
 const SkTechCrypto = require('./resolver/sktech/SkTechCrypto');
 const { manifestPlaybackUrl } = require('./services/ManifestPlaybackUrl');
 const { manifestUserAgent } = require('./services/ManifestUserAgent');
 const { relations: timingRelations } = require('./services/TimingRuntime');
-const { isBlockedDashStream, isBlockedStream } = require('./services/StreamPolicy');
+const { isBlockedDashStream, isBlockedStream, isFrozenMediaPlaylist } = require('./services/StreamPolicy');
 const { isLowPpvSourceMetadata } = require('./services/PpvQualityPolicy');
-
-let _liveOverlayRef;
-/**
- * Resolve the live overlay once per process.
- *
- * Guarded rather than required: streams.js is loaded by unit tests with a
- * partial container, and a missing registration must degrade to "no overlay"
- * instead of throwing while resolving somebody's stream.
- */
-function _liveOverlay() {
-  if (_liveOverlayRef !== undefined) return _liveOverlayRef;
-  try {
-    if (typeof container.hasRegistration === 'function' && !container.hasRegistration('liveOverlayService')) {
-      _liveOverlayRef = null;
-      return null;
-    }
-    _liveOverlayRef = container.resolve('liveOverlayService') || null;
-  } catch (_) {
-    _liveOverlayRef = null;
-  }
-  return _liveOverlayRef;
-}
 
 // Source selection (shared by handleStream and prewarmMatch)
 function detectChannelCountry(channelName) {
   return ChannelCountryService.detectChannelCountry(channelName);
+}
+
+function resolveRowLanguageContext(row, match, isChannelCard) {
+  if (!row || typeof row !== 'object') {
+    return { channelName: '', countryInfo: null, canonicalLang: '' };
+  }
+  const originalTitle = row.title || '';
+  const explicitChannel = [row.canonicalChannel, row.channelName]
+    .find(value => typeof value === 'string' && value.trim() &&
+      ![match?.title, match?.baseTitle].some(event => typeof event === 'string' &&
+        event.trim().toLowerCase() === value.trim().toLowerCase())) || '';
+  let channelName = explicitChannel.trim();
+  if (originalTitle && !channelName) {
+    const titleChannelMatch = originalTitle.match(/\(([^)]+)\)/);
+    if (titleChannelMatch && titleChannelMatch[1]) {
+      const inner = titleChannelMatch[1];
+      if (!/^(?:\d{3,4}p\d{0,2}|sd|hd|fhd|uhd|4k(?:\s+uhd)?|8k|live\s+event|event|live\s+stream|stream\s*\d*)$/i.test(inner) && inner !== 'Auto' && !inner.toLowerCase().startsWith('stream')) {
+        channelName = inner;
+      } else {
+        const bracketName = originalTitle.match(/^\s*\[([^\]]{2,40})\]/);
+        if (bracketName && bracketName[1] &&
+            !/^(?:\d{3,4}p\d{0,2}|sd|hd|fhd|uhd|4k(?:\s+uhd)?|8k)$/i.test(bracketName[1].trim())) {
+          channelName = bracketName[1].trim();
+        }
+      }
+    } else if (!originalTitle.includes('Stream') && !originalTitle.includes('Auto')) {
+      channelName = originalTitle;
+    }
+  }
+  const isChannelCardTitle = Boolean(match && isChannelCard);
+  if (isChannelCardTitle && row.canonicalChannel) {
+    channelName = row.canonicalChannel;
+  } else if (!channelName && isChannelCardTitle) {
+    channelName = row.canonicalChannel || row.channelName || (match && match.title) || '';
+  }
+
+  let countryInfo = null;
+  if (row.group && !/^(?:live tv|general|channels|networks|other|multi-region)$/i.test(String(row.group).trim())) {
+    countryInfo = detectChannelCountry(row.group);
+  }
+  if (!countryInfo && row.country) {
+    countryInfo = detectChannelCountry(row.country);
+  }
+  if (!countryInfo && row.channelName) {
+    countryInfo = detectChannelCountry(row.channelName);
+  }
+  if (!countryInfo && channelName) {
+    channelName = channelName.trim();
+    countryInfo = detectChannelCountry(channelName);
+  }
+  if (!countryInfo) {
+    const fallbackChannel = row.canonicalChannel || row.channelName || (match && match.title) || '';
+    if (fallbackChannel) {
+      countryInfo = detectChannelCountry(fallbackChannel);
+    }
+  }
+
+  const rawLang = row.language || (countryInfo && countryInfo.language) || '';
+  const canonicalLang = canonicalLanguage(rawLang);
+  return { channelName, countryInfo, canonicalLang };
 }
 
 function isEventStreamSource(src) {
@@ -53,44 +93,91 @@ function isEventStreamSource(src) {
   return false;
 }
 
+const CHANNEL_FALLBACK_SOURCES = new Set([
+  'damitv', 'vavoo', 'cdnlive', 'timstreams', 'streamsports99', 'streamsports', 'moviebox_tv'
+]);
+
+function isChannelFallbackSource(src, stream = null) {
+  if (!src || !src.source) return false;
+  const source = String(src.source);
+  if (source === 'daddylive') return !isEventStreamSource(src);
+  if (source === 'scorezone') return typeof src.id === 'string' && src.id.startsWith('sz_iptv_');
+  return CHANNEL_FALLBACK_SOURCES.has(source);
+}
+
+function isChannelFallbackStream(stream) {
+  if (!stream) return false;
+  if (typeof stream._isChannelFallback === 'boolean') return stream._isChannelFallback;
+  const source = String(stream._source || stream.source || '');
+  if (!source) return false;
+  if (source === 'daddylive') return true;
+  return CHANNEL_FALLBACK_SOURCES.has(source);
+}
+
+function playbackIdentity(row) {
+  if (!row) return null;
+  if (row.ytId) return 'yt:' + row.ytId;
+  if (row.url) return 'url:' + row.url;
+  if (row.externalUrl) return 'ext:' + row.externalUrl;
+  return null;
+}
+
+function dedupeByPlaybackIdentity(rows, { keepUnkeyed = false } = {}) {
+  const out = [];
+  const seen = new Map();
+  for (const row of rows) {
+    if (!row) continue;
+    const identity = playbackIdentity(row);
+    if (!identity) {
+      if (keepUnkeyed) out.push(row);
+      continue;
+    }
+    if (!seen.has(identity)) {
+      seen.set(identity, out.length);
+      out.push(row);
+      continue;
+    }
+  }
+  return out;
+}
+
 const SOURCE_PRIORITY = {
   scorezone: 1,
-  leaf: 1,
-  daddylive: 1,
-  pitsport: 2,
-  vavoo: 2,
-  sktech: 2,
-  ppvst: 2,
-  damitv: 2,
-  ak47live: 2,
-  golf: 2,
-  delta: 2,
-  echo: 2,
-  replayzone: 2,
-  livetv: 2,
-  soccerfull: 2,
-  basketballvideo: 2,
-  nflvideo: 2,
-  fullraces: 2,
-  hockeyreplays: 2,
-  mlblive: 2,
-  leaf_recap: 2,
-  watchfooty: 2,
-  admin: 3,
-  streamedpk: 3,
-  embedindia: 3,
-  embedst: 3,
-  cdnlive: 3,
-  streamsports99: 4,
-  timstreams: 9,
+  timstreams: 2,
+  ppvst: 3,
+  pitsport: 4,
+  sportsbite: 4,
+  daddylive: 5,
+  roxiestreams: 5,
+  vavoo: 6,
+  sktech: 7,
+  damitv: 8,
+  ak47live: 8,
+  golf: 8,
+  delta: 8,
+  echo: 8,
+  replayzone: 8,
+  livetv: 8,
+  soccerfull: 8,
+  basketballvideo: 8,
+  nflvideo: 8,
+  fullraces: 8,
+  hockeyreplays: 8,
+  mlblive: 8,
+  admin: 9,
+  embedindia: 9,
+  embedst: 9,
+  cdnlive: 9,
+  streamsports99: 10,
   streamsports: 13
 };
 
 const VERIFY_BODY_MAX_BYTES = 64 * 1024;
+const { lacksPlaylistEvidence } = require('./services/PlaylistEvidence');
 
-const KNOWN_REPLAY_SOURCES = ['replayzone', 'livetv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive', 'leaf_recap'];
-const KNOWN_LIVE_SOURCES = ['ppvst', 'daddylive', 'watchfooty', 'cdnlive', 'streamsports99', 'timstreams', 'streamsports', 'embedindia', 'embedst', 'streamedpk', 'damitv', 'sktech', 'vavoo', 'ak47live', 'leaf', 'scorezone', 'pitsport'];
-const KNOWN_FALLBACKS = ['ppvst', 'daddylive', 'watchfooty', 'cdnlive', 'streamsports99', 'timstreams', 'streamsports', 'embedindia', 'embedst', 'streamedpk', 'replayzone', 'livetv', 'damitv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive', 'leaf_recap', 'sktech', 'vavoo', 'ak47live', 'leaf', 'scorezone', 'pitsport'];
+const KNOWN_REPLAY_SOURCES = ['replayzone', 'livetv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive'];
+const KNOWN_LIVE_SOURCES = ['ppvst', 'daddylive', 'cdnlive', 'streamsports99', 'timstreams', 'streamsports', 'embedindia', 'embedst', 'damitv', 'sktech', 'vavoo', 'ak47live', 'scorezone', 'pitsport', 'sportsbite', 'sportzx', 'roxiestreams', 'moviebox_sports', 'moviebox_tv'];
+const KNOWN_FALLBACKS = ['ppvst', 'daddylive', 'cdnlive', 'streamsports99', 'timstreams', 'streamsports', 'embedindia', 'embedst', 'replayzone', 'livetv', 'damitv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive', 'sktech', 'vavoo', 'ak47live', 'scorezone', 'pitsport', 'sportsbite', 'sportzx', 'roxiestreams', 'moviebox_sports', 'moviebox_tv'];
 
 // Labeling tables hoisted to module scope: they were allocated per request
 // (handleStream) and per formatChannelStreamTitle call.
@@ -102,12 +189,11 @@ const STREAM_SPORT_ICONS = {
 const NICE_NAMES = {
   vavoo: 'Vavoo',
   cdnlive: 'CDNLiveTV',
-  watchfooty: 'WatchFooty',
   daddylive: 'DaddyLive',
   timstreams: 'TimStreams',
   streamsports: 'StreamSports',
   streamsports99: 'StreamSports99',
-  'embedindia': 'Streamed.pk', 'embedst': 'Streamed.pk', 'streamedpk': 'Streamed.pk',
+  'embedindia': 'Streamed.pk', 'embedst': 'Streamed.pk',
   'replayzone': 'ReplayZone',
   'livetv': 'LiveTV',
   'damitv': 'DamiTV',
@@ -119,25 +205,27 @@ const NICE_NAMES = {
   'fullraces': 'FullRaces',
   'hockeyreplays': 'HockeyReplays',
   'mlblive': 'MLBLive',
-  'leaf_recap': 'Highfly Recap',
   admin: 'Streamed.pk',
   echo: 'Streamed.pk',
   golf: 'Streamed.pk',
   delta: 'Streamed.pk',
   scorezone: 'ScoreZone',
-  pitsport: 'PitSport'
+  pitsport: 'PitSport',
+  sportsbite: 'SportsBite',
+  sportzx: 'SportzX',
+  roxiestreams: 'RoxieStreams',
+  moviebox_sports: 'MovieBox Sports',
+  moviebox_tv: 'MovieBox TV'
 };
 
 const CHANNEL_TITLE_NICE_NAMES = {
   daddylive: 'DaddyLive',
-  watchfooty: 'WatchFooty',
   cdnlive: 'CDNLiveTV',
   streamsports99: 'StreamSports99',
   timstreams: 'TimStreams',
   streamsports: 'StreamSports',
   embedindia: 'Streamed.pk',
   embedst: 'Streamed.pk',
-  streamedpk: 'Streamed.pk',
   replayzone: 'ReplayZone',
   livetv: 'LiveTV',
   damitv: 'DamiTV',
@@ -147,14 +235,17 @@ const CHANNEL_TITLE_NICE_NAMES = {
   fullraces: 'FullRaces',
   hockeyreplays: 'HockeyReplays',
   mlblive: 'MLBLive',
-  leaf_recap: 'Highfly Recap',
   sktech: 'SKTech',
   vavoo: 'Vavoo',
   ppvst: 'PPV.st',
   ak47live: 'AK47Live',
-  leaf: 'Leaf',
   scorezone: 'ScoreZone',
-  pitsport: 'PitSport'
+  pitsport: 'PitSport',
+  sportsbite: 'SportsBite',
+  sportzx: 'SportzX',
+  roxiestreams: 'RoxieStreams',
+  moviebox_sports: 'MovieBox Sports',
+  moviebox_tv: 'MovieBox TV'
 };
 
 function isReplaySource(sourceName) {
@@ -175,7 +266,6 @@ function selectSources(matchSources, config, match = null) {
 
   const checkAllowed = (srcName, enabledList) => {
     if (srcName.startsWith('yaml_')) return true;
-    if (srcName === 'embedindia' || srcName === 'embedst') return enabledList.includes('streamedpk');
     return enabledList.includes(srcName);
   };
 
@@ -245,15 +335,13 @@ async function dispatchToProvider(sourceName, src, match, opts = {}) {
     try {
       const provider = container.resolve('damiTvProvider');
       resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
-      console.info('[DamiTV] Dispatch finished', JSON.stringify({ ms: Date.now() - startedAt, streams: Array.isArray(resStreams) ? resStreams.length : 0 }));
+      // `streams` counts the web-player fallback too, so `playable` is what separates a real stream from an empty extraction.
+      console.info('[DamiTV] Dispatch finished', JSON.stringify({ ms: Date.now() - startedAt, streams: Array.isArray(resStreams) ? resStreams.length : 0, playable: Array.isArray(resStreams) ? resStreams.filter(s => s && s.url).length : 0 }));
     } catch (failure) {
       const kind = ['TimeoutError', 'AbortError', 'TypeError', 'SyntaxError'].includes(failure?.name) ? failure.name : 'Error';
       console.warn('[DamiTV] Dispatch failed', JSON.stringify({ ms: Date.now() - startedAt, kind }));
       throw failure;
     }
-  } else if (sourceName === 'watchfooty') {
-    const provider = container.resolve('watchFootyProvider');
-    resStreams = await provider.resolveStream(src.id, match.category, match.title);
   } else if (sourceName === 'cdnlive') {
     const provider = container.resolve('cdnLiveProvider');
     resStreams = await provider.resolveStream(src.id, match.category, match.title);
@@ -265,9 +353,6 @@ async function dispatchToProvider(sourceName, src, match, opts = {}) {
     resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
   } else if (sourceName === 'embedst') {
     const provider = container.resolve('embedStProvider');
-    resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
-  } else if (sourceName === 'streamedpk') {
-    const provider = container.resolve('streamedPkProvider');
     resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
   } else if (sourceName === 'replayzone') {
     const provider = container.resolve('replayzoneProvider');
@@ -283,7 +368,7 @@ async function dispatchToProvider(sourceName, src, match, opts = {}) {
     resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
   } else if (sourceName === 'soccerfull') {
     const provider = container.resolve('soccerFullProvider');
-    resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
+    resStreams = await provider.resolveStream(src.id, match.category, match.title, src, opts);
   } else if (sourceName === 'basketballvideo') {
     const provider = container.resolve('basketballVideoProvider');
     resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
@@ -308,17 +393,26 @@ async function dispatchToProvider(sourceName, src, match, opts = {}) {
   } else if (sourceName === 'ak47live') {
     const provider = container.resolve('ak47LiveProvider');
     resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
-  } else if (sourceName === 'leaf') {
-    const provider = container.resolve('leafProvider');
-    resStreams = await provider.resolveStream(src.id, match.category, match.title, src, { ...opts, matchId: match.id });
-  } else if (sourceName === 'leaf_recap') {
-    const provider = container.resolve('leafRecapProvider');
-    resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
   } else if (sourceName === 'scorezone') {
     const provider = container.resolve('scorezoneProvider');
     resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
   } else if (sourceName === 'pitsport') {
     const provider = container.resolve('pitSportProvider');
+    resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
+  } else if (sourceName === 'sportsbite') {
+    const provider = container.resolve('sportsBiteProvider');
+    resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
+  } else if (sourceName === 'sportzx') {
+    const provider = container.resolve('sportzxProvider');
+    resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
+  } else if (sourceName === 'roxiestreams') {
+    const provider = container.resolve('roxiestreamsProvider');
+    resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
+  } else if (sourceName === 'moviebox_sports') {
+    const provider = container.resolve('movieboxSportsProvider');
+    resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
+  } else if (sourceName === 'moviebox_tv') {
+    const provider = container.resolve('movieboxTvProvider');
     resStreams = await provider.resolveStream(src.id, match.category, match.title, src);
   } else if (sourceName.startsWith('yaml_')) {
     const yamlProviders = container.resolve('yamlProviders');
@@ -343,6 +437,23 @@ async function dispatchToProvider(sourceName, src, match, opts = {}) {
 const RESOLVE_ATTEMPTS = Number(process.env.RESOLVE_ATTEMPTS || 2);
 const RESOLVE_TOTAL_BUDGET_MS = Number(process.env.RESOLVE_TOTAL_BUDGET_MS || 12000);
 
+function hasHardStopCause(error) {
+  if (!error || typeof error !== 'object') return false;
+  try {
+    const seen = new Set();
+    for (let current = error, depth = 0; current && typeof current === 'object' && depth < 8; current = current.cause, depth++) {
+      if (seen.has(current)) return false;
+      seen.add(current);
+      if (current.isFatal === true || current.name === 'AbortError' ||
+          current.code === 'ERR_OUTBOUND_BLOCKED' || current.code === 'ERR_OUTBOUND_CAPACITY' ||
+          /^ERR_NATIVE_(POOL|SLOT)_/.test(current.code || '')) {
+        return true;
+      }
+    }
+  } catch (_) { return false; }
+  return false;
+}
+
 // Resolve one source, retaining inconclusive local failures for the mint/cache layer.
 async function resolveSource(src, match, config, opts = {}) {
   if (isEventStreamSource(src)) {
@@ -362,7 +473,7 @@ async function resolveSource(src, match, config, opts = {}) {
       baseDelayMs: 300,
       maxDelayMs: 1200,
       deadlineAt,
-      shouldRetryError: error => !opts?.signal?.aborted && isTransientError(error),
+      shouldRetryError: error => !opts?.signal?.aborted && !hasHardStopCause(error) && (isTransientError(error) || isTransientStatus(error?.statusCode)),
       label: `resolve:${sourceName}`,
       // An empty result is a real answer ("nothing on offer"), not a failure —
       // retrying it would spend the budget to be told the same thing twice.
@@ -373,12 +484,14 @@ async function resolveSource(src, match, config, opts = {}) {
     for (const s of resStreams) {
       s.score = streamScorer.calculateScore(s, sourceName);
       s._source = sourceName;
+      s._isChannelFallback = isChannelFallbackSource(src, s);
     }
   } catch (e) {
     reportInconclusiveResolution(e, opts);
+    try { opts?.onResolveFailure?.(e); } catch (_) {}
     // Distinguish "the network flaked and kept flaking" from "this provider is
     // broken": the first is expected noise, the second wants a stack trace.
-    if (isTransientError(e)) {
+    if (!hasHardStopCause(e) && (isTransientError(e) || isTransientStatus(e?.statusCode))) {
       console.warn(`[streams.js] ${sourceName}/${src.id} unreachable after ${RESOLVE_ATTEMPTS} attempt(s): ${e.message}`);
     } else {
       console.error(`[streams.js] ${sourceName}/${src.id} failed to resolve:`, e && e.stack ? e.stack : e);
@@ -398,6 +511,9 @@ const { safeFetch: _safeFetch, streamingFetch: _streamingFetch } = require('./se
 const VERIFY_TIMEOUT_MS = Number(process.env.VERIFY_TIMEOUT_MS || 5000);
 const VERIFY_TOTAL_BUDGET_MS = Number(process.env.VERIFY_TOTAL_BUDGET_MS || 9000);
 const VERIFY_ATTEMPTS = Number(process.env.VERIFY_ATTEMPTS || 3);
+// Probes share the 4-slot native pool with manifest/segment traffic, so firing one
+// per source at once (10+ sources on a busy match) makes admissions expire.
+const VERIFY_CONCURRENCY = Math.min(8, Math.max(1, Math.floor(Number(process.env.VERIFY_CONCURRENCY)) || 3));
 
 // Speed probe: one ranged segment fetch per stream, used to derive speedScore.
 // The range must be large enough that transfer time dominates TTFB, otherwise
@@ -439,7 +555,14 @@ function parseManifestProxyUrl(rawUrl) {
 
 // Probe the upstream segment directly; never request the addon's signed redirect.
 function buildProbeSegmentUrl(segmentUri, manifestUrl) {
-  return resolveSegmentUrl(segmentUri, manifestUrl);
+  if (typeof resolveSegmentUrl === 'function') {
+    return resolveSegmentUrl(segmentUri, manifestUrl);
+  }
+  try {
+    return new URL(segmentUri, manifestUrl).toString();
+  } catch (_) {
+    return '';
+  }
 }
 
 // Stream only the bounded speed sample through the shared guarded transport.
@@ -687,7 +810,6 @@ function repairRefererFor(targetUrl) {
     }
   } catch (_) { /* fall through to the hard-coded chain */ }
 
-  if (/\.wfty\.st$/.test(host) || /watchfooty/i.test(host)) return 'https://sportsembed.su/';
   if (/\.strmd\.st$/.test(host) || /streamed/i.test(host)) return 'https://embed.st/';
   if (/tiestep|dlive|thedaddy|dlstreams|daddylive|assetrage|romponalis/i.test(host) || /\.7odxv0l067ka\.net$/.test(host)) return 'https://assetrage.net/';
   // Terminal hosts discovered by the DaddyLive iframe-domain audit. These
@@ -763,7 +885,7 @@ async function runVerificationAttempt(targetUrl, headers, deadlineAt, options) {
       signal.throwIfAborted();
       const response = await _safeFetch(targetUrl, {
         method: 'GET', headers, signal, timeoutMs, attempts: 1,
-        maxBodyBytes: VERIFY_BODY_MAX_BYTES
+        maxBodyBytes: VERIFY_BODY_MAX_BYTES, diagnosticOwner: 'verify'
       });
       signal.throwIfAborted();
       const body = await response.text();
@@ -777,9 +899,212 @@ async function runVerificationAttempt(targetUrl, headers, deadlineAt, options) {
   }
 }
 
-async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts = {}) {
+// Verified bodies arrive through the manifest proxy, so a relative segment URI
+// in the playlist resolves against the upstream URL, not against our /api route.
+function upstreamPlaylistUrl(targetUrl) {
+  if (typeof targetUrl !== 'string') return targetUrl;
+  try {
+    const inner = new URL(targetUrl, 'http://localhost').searchParams.get('url');
+    return inner || targetUrl;
+  } catch (_) {
+    return targetUrl;
+  }
+}
 
-  const checkedStreams = await Promise.all(streams.map(async (s) => {
+function parseMediaSequenceAndDuration(playlistText) {
+  if (typeof playlistText !== 'string' || !playlistText.includes('#EXT')) {
+    return { mediaSequence: null, targetDurationSec: null, mediaSegments: [] };
+  }
+  const seqMatch = /#EXT-X-MEDIA-SEQUENCE:\s*(\d+)/.exec(playlistText);
+  const targetMatch = /#EXT-X-TARGETDURATION:\s*([\d.]+)/.exec(playlistText);
+  const mediaSequence = seqMatch ? Number(seqMatch[1]) : null;
+  const targetDurationSec = targetMatch ? Number(targetMatch[1]) : null;
+  const isMaster = /#EXT-X-STREAM-INF/i.test(playlistText);
+  const mediaSegments = [];
+  if (!isMaster) {
+    let expectSegment = false;
+    for (const rawLine of playlistText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith('#EXTINF:')) {
+        expectSegment = true;
+        continue;
+      }
+      if (line.startsWith('#')) continue;
+      if (expectSegment) {
+        mediaSegments.push(line);
+        expectSegment = false;
+      }
+    }
+  }
+  return { mediaSequence, targetDurationSec, mediaSegments };
+}
+
+function evaluatePlaylistLiveness({ prevSequence, prevObservedAt, currentSequence, now = Date.now(), targetDurationSec }) {
+  if (currentSequence === 0) return 'frozen';
+  if (prevSequence != null && Number.isFinite(currentSequence) && currentSequence > 0) {
+    if (currentSequence > prevSequence) return 'advancing';
+    if (currentSequence === prevSequence) {
+      const targetMs = (Number.isFinite(targetDurationSec) && targetDurationSec > 0 ? targetDurationSec : 6) * 1000;
+      return (now - prevObservedAt) < targetMs ? 'inconclusive' : 'flat';
+    }
+  }
+  return 'ok';
+}
+
+function classifyVerificationFailureReason(error, status, phase = 'playlist') {
+  if (error) {
+    try {
+      const seen = new Set();
+      for (let current = error, depth = 0; current && typeof current === 'object' && depth < 8; current = current.cause, depth++) {
+        if (seen.has(current)) break;
+        seen.add(current);
+        if (current.name === 'AbortError') return { reason: 'cancelled', retryable: false };
+        const isCapacity = current.code === 'ERR_OUTBOUND_CAPACITY' || /^ERR_NATIVE_(POOL|SLOT)_/.test(current.code || '');
+        if (current.code === 'ERR_OUTBOUND_BLOCKED' || (current.isFatal === true && !isCapacity)) {
+          return { reason: 'definitive_rejection', retryable: false };
+        }
+        if (isCapacity) return { reason: 'capacity', retryable: true };
+      }
+    } catch (_) {
+      return { reason: 'definitive_rejection', retryable: false };
+    }
+    if (typeof error.failureReason === 'string' && error.failureReason) {
+      const r = error.failureReason;
+      const retryable = !['definitive_rejection', 'unsupported_policy', 'ended_or_frozen', 'playlist_invalid', 'empty_streams', 'cancelled', 'deadline_expired'].includes(r);
+      return { reason: r, retryable };
+    }
+    const reasonHint = inconclusiveErrorReason(error);
+    if (reasonHint === 'capacity') return { reason: 'capacity', retryable: true };
+    if (reasonHint === 'timeout' || error.name === 'TimeoutError' || /timeout|timed out/i.test(error.message || '')) {
+      return { reason: phase === 'resolve' ? 'resolve_timeout' : phase === 'segment' ? 'segment_timeout' : 'playlist_timeout', retryable: true };
+    }
+    if (isTransientStatus(error.statusCode)) {
+      return { reason: error.statusCode === 429 ? 'http_429' : 'http_5xx', retryable: true };
+    }
+    if ([400, 401, 403, 404, 410].includes(error.statusCode)) {
+      return { reason: 'definitive_rejection', retryable: false };
+    }
+    if (isTransientError(error)) {
+      return { reason: 'unavailable', retryable: true };
+    }
+    return { reason: 'definitive_rejection', retryable: false };
+  }
+  if (status === 429) return { reason: 'http_429', retryable: true };
+  if (status === 408 || status >= 500) return { reason: 'http_5xx', retryable: true };
+  if ([400, 401, 403, 404, 410].includes(status)) return { reason: 'definitive_rejection', retryable: false };
+  return { reason: phase === 'segment' ? 'segment_failed' : 'playlist_invalid', retryable: false };
+}
+
+async function consumeSegmentMinimumEvidence(response) {
+  const contentType = response?.headers && typeof response.headers.get === 'function'
+    ? String(response.headers.get('content-type') || '')
+    : '';
+  if (/^(?:text\/html|application\/json)\b/i.test(contentType)) {
+    if (response.body && typeof response.body.cancel === 'function') {
+      await response.body.cancel().catch(() => {});
+    }
+    return false;
+  }
+  const contentLength = response?.headers && typeof response.headers.get === 'function'
+    ? response.headers.get('content-length')
+    : null;
+  if (response?.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    try {
+      const first = await reader.read();
+      const gotBytes = Boolean(first && !first.done && first.value && first.value.byteLength > 0);
+      await reader.cancel().catch(() => {});
+      if (!gotBytes && contentLength === '0') return false;
+      return gotBytes || contentLength === null || Number(contentLength) > 0;
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+    }
+  }
+  if (response?.body && typeof response.body.cancel === 'function') {
+    await response.body.cancel().catch(() => {});
+  }
+  return contentLength === null || Number(contentLength) > 0;
+}
+
+async function verifyRecentEventSegment(playlistText, playlistUrl, reqHeaders, verifyDeadlineAt, options) {
+  const { mediaSegments } = parseMediaSequenceAndDuration(playlistText);
+  if (!mediaSegments.length) return { ok: true };
+  const recentUri = mediaSegments[mediaSegments.length - 1];
+  const segmentUrl = buildProbeSegmentUrl(recentUri, upstreamPlaylistUrl(playlistUrl));
+  if (!segmentUrl) return { ok: false, retryable: false, reason: 'segment_failed' };
+  const segHeaders = { ...reqHeaders, Range: 'bytes=0-1023' };
+
+  try {
+    const attemptResult = await withRetry(async () => {
+      options?.signal?.throwIfAborted();
+      const remainingMs = verifyDeadlineAt - Date.now();
+      const timeoutMs = Math.min(VERIFY_TIMEOUT_MS, remainingMs);
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw createAttemptTimeoutError();
+      const timeout = new AbortController();
+      const attemptSignal = AbortSignal.any([timeout.signal, ...(options?.signal ? [options.signal] : [])]);
+      const timer = setTimeout(() => timeout.abort(createAttemptTimeoutError()), timeoutMs);
+      try {
+        const res = await guardedProbeFetch(segmentUrl, {
+          method: 'GET',
+          headers: segHeaders,
+          signal: attemptSignal,
+          timeoutMs
+        });
+        if (!res) {
+          return { ok: false, status: 0, definitive: true };
+        }
+        if (isTransientStatus(res.status)) {
+          if (res.body && typeof res.body.cancel === 'function') {
+            await res.body.cancel().catch(() => {});
+          }
+          return { ok: false, status: res.status };
+        }
+        if (!res.ok) {
+          if (res.body && typeof res.body.cancel === 'function') {
+            await res.body.cancel().catch(() => {});
+          }
+          return { ok: false, status: res.status, definitive: true };
+        }
+        const hasEvidence = await consumeSegmentMinimumEvidence(res);
+        if (!hasEvidence) {
+          return { ok: false, status: res.status, definitive: true };
+        }
+        return { ok: true, status: res.status };
+      } finally {
+        clearTimeout(timer);
+      }
+    }, {
+      attempts: VERIFY_ATTEMPTS,
+      deadlineAt: verifyDeadlineAt,
+      label: 'verify-segment',
+      shouldRetryError: error => !options?.signal?.aborted && isTransientError(error),
+      shouldRetryResult: r => !r.ok && !r.definitive && isTransientStatus(r.status)
+    });
+
+    if (attemptResult && attemptResult.ok) return { ok: true };
+    if (attemptResult && !attemptResult.definitive && isTransientStatus(attemptResult.status)) {
+      const classified = classifyVerificationFailureReason(null, attemptResult.status, 'segment');
+      return { ok: false, retryable: classified.retryable, reason: classified.reason };
+    }
+    return { ok: false, retryable: false, reason: 'segment_failed' };
+  } catch (err) {
+    const classified = classifyVerificationFailureReason(err, null, 'segment');
+    return {
+      ok: false,
+      retryable: classified.retryable,
+      reason: classified.reason === 'definitive_rejection' ? 'segment_failed' : classified.reason
+    };
+  }
+}
+
+async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts = {}) {
+  // No new probe starts after the shared budget is spent; those streams are kept
+  // unverified (same policy as a 403 with no referer) instead of being dropped.
+  const probeStartDeadlineAt = Date.now() + VERIFY_TOTAL_BUDGET_MS;
+  let keptUnverified = 0;
+
+  const checkedStreams = await mapWithConcurrency(streams, VERIFY_CONCURRENCY, async (s) => {
     if (!s) return null;
     // Web-player results are represented by externalUrl, not a media URL.
     // They do not need an HLS probe and must survive the verification step.
@@ -800,7 +1125,7 @@ async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts =
     }
 
     // We only pre-flight check direct live streams (m3u8 urls). Web player links or direct VODs are kept blindly.
-    if (s.url.includes('cdnlivetv.tv') || s.url.includes('/watch?') || s.url.includes('.mp4') || s.url.includes('pixeldrain.com') || s.url.includes('okcdn.ru') || s.url.includes('vkuser.net') || s.url.includes('mycdn.me') || s._source === 'hockeyreplays' || (s.behaviorHints && s.behaviorHints.notWebReady === false)) return s;
+    if (!opts.requireLivePlaylist && (s.url.includes('/watch?') || s.url.includes('.mp4') || s.url.includes('pixeldrain.com') || s.url.includes('okcdn.ru') || s.url.includes('vkuser.net') || s.url.includes('mycdn.me') || s._source === 'hockeyreplays' || (s.behaviorHints && s.behaviorHints.notWebReady === false && s._source !== 'cdnlive'))) return s;
 
     let targetUrl = s.url;
     let referer = '';
@@ -851,7 +1176,8 @@ async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts =
       // sample used to drop a stream that plays perfectly well, and then
       // negative-cache it. Retry the transient answers, within a budget that
       // keeps the whole verification inside handleStream's soft deadline.
-      const verifyDeadlineAt = Date.now() + VERIFY_TOTAL_BUDGET_MS;
+      if (Date.now() >= probeStartDeadlineAt) { keptUnverified++; return opts.requireLivePlaylist ? null : s; }
+      const verifyDeadlineAt = Math.min(opts.deadlineAt ?? Infinity, Date.now() + VERIFY_TOTAL_BUDGET_MS);
       try {
         const result = await withRetry(
           () => runVerificationAttempt(targetUrl, reqHeaders, verifyDeadlineAt, opts),
@@ -874,14 +1200,20 @@ async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts =
         const inconclusive = reportInconclusiveResolution(fetchErr, opts);
         const kind = inconclusive ? 'temporarily unavailable' : isTransientError(fetchErr) ? 'unreachable after retries' : 'hard error';
         console.log(`[Filter] Dropped stream (${kind}): ${targetUrl} - ${fetchErr.message}`);
-        if (cacheKey && !inconclusive) resolveCache.noteFailure(cacheKey);
+        let retryableVerifyFailure = false;
+        if (opts.onVerifyFailure) {
+          const classified = classifyVerificationFailureReason(fetchErr, null, 'playlist');
+          retryableVerifyFailure = Boolean(classified.retryable);
+          opts.onVerifyFailure(classified.reason, classified.retryable);
+        }
+        if (cacheKey && !inconclusive && !retryableVerifyFailure) resolveCache.noteFailure(cacheKey);
         return null;
       }
 
       // ── Retry-once safety net ───────────────────────────────────────────
       // Two upstream behaviours answer 403/401 to an otherwise healthy stream,
       // and both are repaired by a Referer:
-      //   - some CDNs (notably WatchFooty's wfty.st edge) refuse when the
+      //   - some CDNs refuse when the
       //     Referer is MISSING;
       //   - DaddyLive's segment CDN refuses when the Referer is PRESENT but
       //     from the wrong family: the iframe that happened to serve the
@@ -920,26 +1252,45 @@ async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts =
       }
 
       // Edge servers return 404 for dead streams, 403 for IP-locked/expired tokens, 502 for upstream failures
-      if (res.status === 404 || res.status === 403 || res.status >= 500) {
+      if (res.status === 404 || res.status === 403 || res.status === 429 || res.status >= 500 || res.status === 408 || res.status === 401 || res.status === 410) {
         // A 403 that persisted through the repair attempt, with a referer still
         // attached, is a genuine refusal.
         // A 403 with no referer available at all is not proof of a dead stream,
         // so keep it and let the client try (failing over costs less than
         // silently discarding a working source).
-        if (res.status === 403 && !referer) {
+        if (!opts.requireLivePlaylist && res.status === 403 && !referer) {
           console.log(`[Filter] Keeping stream despite 403 (no referer available): ${targetUrl}`);
           return s;
         }
-        console.log(`[Filter] Dropped dead stream (${res.status}): ${targetUrl}`);
-        if (cacheKey) resolveCache.noteFailure(cacheKey, { status: res.status });
-        return null;
+        if (opts.onVerifyFailure) {
+          const classified = classifyVerificationFailureReason(null, res.status, 'playlist');
+          opts.onVerifyFailure(classified.reason, classified.retryable);
+          if (classified.retryable) {
+            console.log(`[Filter] Temporarily unavailable stream (${res.status}): ${targetUrl}`);
+            return null;
+          }
+        }
+        if (res.status === 404 || res.status === 403 || res.status >= 500) {
+          console.log(`[Filter] Dropped dead stream (${res.status}): ${targetUrl}`);
+          if (cacheKey) resolveCache.noteFailure(cacheKey, { status: res.status });
+          return null;
+        }
       }
 
       // Some CDNs (like lb8.strmd.st) return 200 OK with "Not found" when token is expired.
       // If it doesn't contain #EXT or <MPD (for DASH manifests), it's not a valid playlist.
       const isMpd = targetUrl.includes('.mpd') || bodySample.includes('<MPD') || bodySample.includes('<mpd');
-      if (!isMpd && !isMp4 && !bodySample.includes('#EXT') && !bodyTruncated) {
+      if (opts.requireLivePlaylist && (res.status !== 200 || !bodySample.trimStart().startsWith('#EXTM3U') ||
+          !/^(?:#EXTINF:|#EXT-X-STREAM-INF:)/m.test(bodySample) || bodySample.includes('#EXT-X-ENDLIST'))) {
+        if (opts.onVerifyFailure) {
+          const reason = bodySample.includes('#EXT-X-ENDLIST') ? 'ended_or_frozen' : 'playlist_invalid';
+          opts.onVerifyFailure(reason, false);
+        }
+        return null;
+      }
+      if (lacksPlaylistEvidence({ isMpd, isMp4, bodySample, bodyTruncated })) {
         console.log(`[Filter] Dropped fake 200 stream (Invalid M3U8 body): ${targetUrl}`);
+        if (opts.onVerifyFailure) opts.onVerifyFailure('playlist_invalid', false);
         if (cacheKey) resolveCache.noteFailure(cacheKey);
         return null;
       }
@@ -947,6 +1298,7 @@ async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts =
       // Reject Pluto TV takedown slates ("That's a wrap" / "no longer available on this device" loops)
       if (/takedownslate|ptv_takedownslates/i.test(bodySample)) {
         console.log(`[Filter] Dropped Pluto takedown slate: ${targetUrl}`);
+        if (opts.onVerifyFailure) opts.onVerifyFailure('unsupported_policy', false);
         if (cacheKey) resolveCache.noteFailure(cacheKey);
         return null;
       }
@@ -956,8 +1308,35 @@ async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts =
       // Reject PNG-cloaked streams (HLS playlists pointing to fake .png segments)
       if (/(?:^|\n)[^#\n\r]+\.png(?:\?[^\n\r]*)?(?:\r?\n|$)/i.test(bodySample)) {
         console.log(`[Filter] Dropped PNG-cloaked stream: ${targetUrl}`);
+        if (opts.onVerifyFailure) opts.onVerifyFailure('unsupported_policy', false);
         if (cacheKey) resolveCache.noteFailure(cacheKey);
         return null;
+      }
+
+      if (opts.verifyEventSegment && !isMpd && !isMp4) {
+        if (opts.livenessObservation) {
+          const { mediaSequence, targetDurationSec } = parseMediaSequenceAndDuration(bodySample);
+          const liveness = evaluatePlaylistLiveness({
+            ...opts.livenessObservation,
+            currentSequence: mediaSequence,
+            targetDurationSec
+          });
+          if (liveness === 'inconclusive') {
+            opts.onVerifyFailure?.('liveness_inconclusive', true);
+            return null;
+          }
+          if (liveness === 'flat' || liveness === 'frozen') {
+            opts.onVerifyFailure?.('ended_or_frozen', false);
+            return null;
+          }
+        }
+        const effectiveHeaders = repairedHeaders || reqHeaders;
+        const segOutcome = await verifyRecentEventSegment(bodySample, targetUrl, effectiveHeaders, verifyDeadlineAt, opts);
+        if (!segOutcome.ok) {
+          if (opts.onVerifyFailure) opts.onVerifyFailure(segOutcome.reason, segOutcome.retryable);
+          if (!segOutcome.retryable && cacheKey) resolveCache.noteFailure(cacheKey);
+          return null;
+        }
       }
 
       if (repairedHeaders) {
@@ -994,6 +1373,16 @@ async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts =
         if (ENABLE_SPEED_PROBE && !opts.skipSpeedProbe && !bodyTruncated) {
           await measureStreamSpeed(s, targetUrl, bodySample, referer, origin, m3u8Parser, verifyDeadlineAt);
         }
+
+        if (s.measureBitrate && !s.bitrate && !bodyTruncated && !isMpd && !isMp4) {
+          const measured = await probeBitrate({
+            playlistText: bodySample,
+            playlistUrl: upstreamPlaylistUrl(targetUrl),
+            timeoutMs: Math.max(300, Math.min(2500, verifyDeadlineAt - Date.now()))
+          });
+          if (measured.bitrate) s.bitrate = measured.bitrate;
+          if (measured.resolution && (!s.resolution || s.resolution === 'HD')) s.resolution = measured.resolution;
+        }
       }
 
       // Detect TikTok CDN / ByteDance proxy-heavy streams (.image fake WebP chunks)
@@ -1029,8 +1418,11 @@ async function verifyStreams(streams, cacheKey, m3u8Parser, resolveCache, opts =
       console.log(`[Filter] Dropped timeout/error stream: ${targetUrl} - ${err.message}`);
       return null;
     }
-  }));
+  });
 
+  if (keptUnverified > 0) {
+    console.log(`[Filter] Verify budget spent before probing ${keptUnverified} stream(s); kept unverified`);
+  }
   return checkedStreams.filter(Boolean);
 }
 
@@ -1047,6 +1439,7 @@ async function mintVerifiedSources(src, match, config, cacheKey, opts = {}) {
   } };
   const resolveCache = container.resolve('streamResolveCache');
   const m3u8Parser = container.resolve('m3u8Parser');
+
   const minted = await resolveSource(src, match, config, options);
   const providerReason = inconclusiveStreamsReason(minted);
   if (providerReason) options.onInconclusive(providerReason);
@@ -1060,20 +1453,17 @@ async function mintVerifiedSources(src, match, config, cacheKey, opts = {}) {
 
 // Prewarm: mint tokens for a match's top sources before the user clicks
 // Prewarm all sources by default. This used to default to 3, which meant only the
-// first three providers were minted up-front and the rest (WatchFooty is commonly
-// 4th in priority order) were minted while the user was already waiting on the
-// click. Callers can still pass an explicit smaller number if they ever want to
-// cap it, but the safe default is "everything".
+// first three providers were minted up-front and the rest were minted while the
+// user was already waiting on the click. Callers can still pass an explicit
+// smaller number if they ever want to cap it, but the safe default is "everything".
 // Providers excluded from PREWARMING (not from on-demand resolution).
 // Minting these is the heaviest work in the app:
-//   - admin/echo/golf/delta/streamedpk/embedindia/embedst: Streamed.pk embed
-//     chain — each variant spawns a WASM child process (StreamedPkProvider's
-//     own comment), batches of 5 per mint.
+//   - admin/echo/golf/delta/embedindia/embedst: embed
+//     chain — each variant spawns a WASM child process, batches of 5 per mint.
 //   - ppvst: spawns a full child Node process per resolve (PpvStProvider).
-//   - watchfooty: resolves many variants per source via native extraction.
 // Prewarming them all night is what saturated the origin at peak (measured:
 // Cloudflare 524s). They still resolve normally when a user clicks them.
-const DEFAULT_PREWARM_SKIP_PROVIDERS = 'admin,echo,golf,delta,streamedpk,embedindia,embedst,ppvst,watchfooty,leaf,scorezone,pitsport';
+const DEFAULT_PREWARM_SKIP_PROVIDERS = 'admin,echo,golf,delta,embedindia,embedst,ppvst,scorezone,pitsport';
 
 function prewarmSkipProvidersSet() {
   const raw = process.env.PREWARM_SKIP_PROVIDERS === undefined
@@ -1136,14 +1526,7 @@ function schedulePrewarm(task) {
 async function prewarmMatchNow(match, config, topN = Number.MAX_SAFE_INTEGER, opts = { skipSpeedProbe: true }) {
   try {
     if (!match) return;
-    // Prewarm reads the same effective source list the resolver will use, so a
-    // source that only exists in the live overlay is not silently skipped here
-    // if the prewarm skip list ever drops leaf.
-    const overlay = _liveOverlay();
-    const baseSources = Array.isArray(match.sources) ? match.sources : [];
-    const effectiveSources = (overlay && match.id)
-      ? overlay.mergeSources(match.id, baseSources, match.aliasIds)
-      : baseSources;
+    const effectiveSources = Array.isArray(match.sources) ? match.sources : [];
     if (effectiveSources.length === 0) return;
     const resolveCache = container.resolve('streamResolveCache');
     const activeSources = selectSources(effectiveSources, config || null, match);
@@ -1332,15 +1715,7 @@ async function handleStream(type, id, config) {
   if (!matchId) return { streams: [] };
   const match = cacheService.findMatch(matchId);
 
-  // Live overlay (see LiveOverlayService): an ephemeral provider publishes
-  // sources outside the catalog snapshot. Merge BEFORE the empty-sources guard,
-  // or the exact case this exists for - a card whose catalog sources do not
-  // contain the live source yet - would return no streams at all.
-  const overlay = _liveOverlay();
-  const baseSources = (match && Array.isArray(match.sources)) ? match.sources : [];
-  const effectiveSources = (overlay && match && match.id)
-    ? overlay.mergeSources(match.id, baseSources, match.aliasIds)
-    : baseSources;
+  const effectiveSources = (match && Array.isArray(match.sources)) ? match.sources : [];
 
   if (!match || effectiveSources.length === 0) {
     return { streams: [] };
@@ -1355,7 +1730,7 @@ async function handleStream(type, id, config) {
     const getReplaySourceRank = (s) => {
       const name = (s.name || '').toLowerCase();
       const prov = s.source || '';
-      if (prov === 'soccerfull' || prov === 'replayzone' || prov === 'fullraces' || prov === 'basketballvideo' || prov === 'nflvideo' || prov === 'hockeyreplays' || prov === 'mlblive' || prov === 'leaf_recap') {
+      if (prov === 'soccerfull' || prov === 'replayzone' || prov === 'fullraces' || prov === 'basketballvideo' || prov === 'nflvideo' || prov === 'hockeyreplays' || prov === 'mlblive') {
         if (/part\s*1|1st\s*half|full/i.test(name)) return 1;
         if (/part\s*2|2nd\s*half/i.test(name)) return 2;
         return 3;
@@ -1404,10 +1779,12 @@ async function handleStream(type, id, config) {
 
   // When match is a replay, strictly restrict to replay-capable providers
   // (Prevents live feeds or test/demo streams from masquerading as replays)
+  let isReplayCard = false;
   try {
     const { isReplayMatch } = require('./catalog');
     if (isReplayMatch(match)) {
-      const REPLAY_SOURCES = new Set(['replayzone', 'livetv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive', 'leaf_recap']);
+      isReplayCard = true;
+      const REPLAY_SOURCES = new Set(['replayzone', 'livetv', 'soccerfull', 'basketballvideo', 'nflvideo', 'fullraces', 'hockeyreplays', 'mlblive']);
       const replaySources = candidateSources.filter(s => s && REPLAY_SOURCES.has(s.source));
       if (replaySources.length > 0) {
         candidateSources = replaySources;
@@ -1416,6 +1793,56 @@ async function handleStream(type, id, config) {
   } catch (_) {}
 
   const activeSources = selectSources(candidateSources, config, match);
+  const isChannelCard = Boolean(
+    match ? (
+      match.category === 'networks' ||
+      match.rawCategory === '24/7 TV Channels' ||
+      match.isChannel ||
+      String(match.date) === '0' ||
+      match.kickoff === 0 ||
+      String(match.id || '').includes('_ch_') ||
+      String(id || '').includes('_ch_')
+    ) : (
+      String(id || '').includes('_ch_') ||
+      String(id || '').includes('channel')
+    )
+  );
+  const isTvChannel = Boolean((type === 'tv' || type === 'channel') && isChannelCard);
+  const isReplayRequest = isReplayCard || isHubEpisode;
+  const hasLiveLanguagesConfig = Boolean(config && config.liveLanguages !== undefined && config.liveLanguages !== null);
+  const liveSelectedLanguages = !isReplayRequest
+    ? parseSelectedLanguages(hasLiveLanguagesConfig ? config.liveLanguages : config?.languages)
+    : [];
+  const strictLanguageSet = (!isReplayRequest && config?.languageFilter === 'only' && liveSelectedLanguages.length > 0)
+    ? new Set(liveSelectedLanguages)
+    : null;
+  const languagePriorities = isReplayRequest
+    ? parseLanguagePriority(config)
+    : (hasLiveLanguagesConfig
+        ? liveSelectedLanguages.filter(lang => lang !== ENGLISH)
+        : parseLanguagePriority(config));
+  const explicitLanguagePreference = isReplayRequest
+    ? hasExplicitLanguage(config)
+    : (hasLiveLanguagesConfig
+        ? liveSelectedLanguages.length > 0
+        : hasExplicitLanguage(config));
+
+  const rowLanguageCache = new WeakMap();
+  const getRowLanguageContext = (row) => {
+    if (!row || typeof row !== 'object') return { channelName: '', countryInfo: null, canonicalLang: '' };
+    let cached = rowLanguageCache.get(row);
+    if (!cached) {
+      cached = resolveRowLanguageContext(row, match, isChannelCard);
+      rowLanguageCache.set(row, cached);
+    }
+    return cached;
+  };
+  const isLanguageEligible = (row) => {
+    if (!strictLanguageSet) return true;
+    const { canonicalLang } = getRowLanguageContext(row);
+    if (!canonicalLang) return true;
+    return strictLanguageSet.has(canonicalLang);
+  };
   const streamScorer = container.resolve('streamScorer');
 
   const resolveCache = container.resolve('streamResolveCache');
@@ -1425,8 +1852,7 @@ async function handleStream(type, id, config) {
   // Returns as soon as usable streams exist, bounded by a soft deadline;
   // anything still running keeps going and lands in the resolve cache for the
   // next request. Previously every source had to settle before anything was
-  // returned, so one slow provider (WatchFooty's embed chain: ~56s/variant)
-  // stalled the whole response.
+  // returned, so a single slow provider could stall the whole response.
   const HARD_DEADLINE_MS = Number(process.env.STREAM_HARD_DEADLINE_MS || 15000);
   const SOFT_DEADLINE_MS = Math.min(Number(process.env.STREAM_SOFT_DEADLINE_MS || 6000), HARD_DEADLINE_MS);
   const resolutionStartedAt = Date.now();
@@ -1440,22 +1866,59 @@ async function handleStream(type, id, config) {
   // counted per resolved source key, not per quality/stream variant.
   const PRIORITY1_QUORUM = 3;
   const inFlight = [];
+  const cloneProgressStream = (st, key) => {
+    const copy = {
+      ...st,
+      _sourceKey: key,
+      _cacheKey: st?._cacheKey || key
+    };
+    if (st?.behaviorHints && typeof st.behaviorHints === 'object') {
+      const reqHeaders = st.behaviorHints.proxyHeaders?.request;
+      const respHeaders = st.behaviorHints.proxyHeaders?.response;
+      copy.behaviorHints = {
+        ...st.behaviorHints,
+        ...(st.behaviorHints.proxyHeaders ? {
+          proxyHeaders: {
+            ...st.behaviorHints.proxyHeaders,
+            ...(reqHeaders ? { request: { ...reqHeaders } } : {}),
+            ...(respHeaders ? { response: { ...respHeaders } } : {})
+          }
+        } : {})
+      };
+    }
+    return copy;
+  };
   for (const src of activeSources) {
     const key = resolveKey(src, match.id);
-    const isPriority1 = src.source === 'daddylive' || SOURCE_PRIORITY[src.source] === 1;
+    const isPriority1 = SOURCE_PRIORITY[src.source] === 1;
     // Local positive cache entries are already verified. On a warm re-click,
     // wait for these cheap reads, not for new scrapes on the missing mirrors.
     const wasWarm = isPriority1 && Boolean(resolveCache.has?.(key));
-    const state = { key, source: src.source, isPriority1, wasWarm, promise: null, settled: false, value: [],
-      inconclusive: Boolean(resolveCache.isDeferred?.(key)) };
-    const promise = resolveCache
-      .getOrCreate(key, () => mintVerifiedSources(src, match, config, key, {
-        onInconclusive() { state.inconclusive = true; }
-      }), timingStream)
+    const state = {
+      key,
+      source: src.source,
+      srcId: src.id,
+      isChannelSource: isChannelFallbackSource(src),
+      isPriority1,
+      wasWarm,
+      wasDeferred: Boolean(resolveCache.isDeferred?.(key)),
+      promise: null,
+      settled: false,
+      value: [],
+      listeners: new Set(),
+      inconclusive: Boolean(resolveCache.isDeferred?.(key))
+    };
+    const mint = () => mintVerifiedSources(src, match, config, key, {
+      onInconclusive() { state.inconclusive = true; }
+    });
+    const promise = resolveCache.getOrCreate(key, mint, timingStream)
       .then((minted) => {
-        const hasResults = Array.isArray(minted) && minted.length > 0;
-        state.inconclusive = Boolean(resolveCache.isDeferred?.(key)) || (!hasResults && state.inconclusive);
-        state.value = Array.isArray(minted) ? minted.map((st) => ({ ...st, _cacheKey: key })) : [];
+        const rows = Array.isArray(minted) ? minted : [];
+        const hasResults = rows.length > 0;
+        state.inconclusive = state.inconclusive ||
+          Boolean(resolveCache.isDeferred?.(key)) ||
+          (!hasResults && state.inconclusive);
+        state.value = rows.map((st) => cloneProgressStream(st, key));
         state.settled = true;
         return state.value;
       })
@@ -1482,41 +1945,53 @@ async function handleStream(type, id, config) {
   const isDirectRow = (row) => isYoutubeRow(row) ||
     (typeof row.url === 'string' && row.url.length > 0 && !row.externalUrl && row.name !== 'Nuvio Web Player');
   const publicationRows = () => {
-    const current = inFlight.flatMap(f => f.settled && Array.isArray(f.value) ? f.value : []);
+    const current = inFlight.flatMap(f => (f.settled && Array.isArray(f.value) ? f.value : []));
     const prematch = suppressPreMatchTeamChannels(current, match);
-    const seen = new Set();
-    return prematch.filter(row => {
-      if (!row) return false;
-      const identity = row.ytId ? 'yt:' + row.ytId :
-        (row.url ? 'url:' + row.url : (row.externalUrl ? 'ext:' + row.externalUrl : null));
-      if (!identity || seen.has(identity)) return false;
-      seen.add(identity);
+    const eligible = prematch.filter(row => {
+      if (!row || !playbackIdentity(row)) return false;
       if (isBlockedStream(row)) return false;
+      if (!isLanguageEligible(row)) return false;
       return !config || config.webStreams !== 'disabled' || isDirectRow(row);
     });
+    return dedupeByPlaybackIdentity(eligible);
   };
   const priority1Keys = new Set(inFlight.filter(f => f.isPriority1).map(f => f.key));
+  const totalPriority1 = inFlight.filter(f => f.isPriority1).length;
+  const targetP1Quorum = Math.min(PRIORITY1_QUORUM, totalPriority1);
   const priority1ReadyCount = (rows = publicationRows()) => new Set(rows
-    .filter(row => isDirectRow(row) && priority1Keys.has(row._cacheKey))
-    .map(row => row._cacheKey)).size;
+    .filter(row => isDirectRow(row) && priority1Keys.has(row._sourceKey || row._cacheKey))
+    .map(row => row._sourceKey || row._cacheKey)).size;
   const remainingBudget = () => Math.max(0, HARD_DEADLINE_MS - (Date.now() - resolutionStartedAt));
   const observeUntil = (predicate) => {
     let observing = true;
+    let check = null;
     const promise = new Promise(resolve => {
-      const check = () => { if (observing && predicate()) resolve(); };
-      for (const f of inFlight) if (!f.settled) f.promise.then(check, check);
+      check = () => { if (observing && predicate()) resolve(); };
+      for (const f of inFlight) {
+        if (!f.settled) f.promise.then(check, check);
+        f.listeners?.add(check);
+      }
       check();
     });
-    return { promise, stop() { observing = false; } };
+    return {
+      promise,
+      stop() {
+        observing = false;
+        if (check) for (const f of inFlight) f.listeners?.delete(check);
+      }
+    };
   };
 
   const warmPriority1 = inFlight.filter(f => f.wasWarm);
-  if (new Set(warmPriority1.map(f => f.key)).size >= PRIORITY1_QUORUM) {
+  if (targetP1Quorum > 0 && new Set(warmPriority1.map(f => f.key)).size >= targetP1Quorum) {
     // has() is only a hint: expiry can turn that cheap read into a new mint.
     // Return when enough actual direct results arrive, bounded even if another
     // formerly warm key is still being refreshed.
-    const warm = observeUntil(() => priority1ReadyCount() >= PRIORITY1_QUORUM ||
-      inFlight.every(f => f.settled));
+    const warm = observeUntil(() => {
+      if (inFlight.every(f => f.settled)) return true;
+      const eligible = publicationRows();
+      return priority1ReadyCount(eligible) >= targetP1Quorum;
+    });
     await settleBefore(warm.promise, Math.min(SOFT_DEADLINE_MS, remainingBudget()), null);
     warm.stop();
   } else {
@@ -1533,51 +2008,37 @@ async function handleStream(type, id, config) {
   // sources succeeded, retain the bounded hard-window wait. Unsettled mirrors
   // cannot stall a normal event once a playable Priority-1 quorum is ready.
   const TV_CHANNEL_QUORUM = Number(process.env.TV_CHANNEL_QUORUM || 5);
-  const isTvChannel = Boolean(
-    (type === 'tv' || type === 'channel') &&
-    (match ? (
-      match.category === 'networks' ||
-      match.isChannel ||
-      String(match.date) === '0' ||
-      match.kickoff === 0 ||
-      String(match.id || '').includes('_ch_') ||
-      String(id || '').includes('_ch_')
-    ) : (
-      String(id || '').includes('_ch_') ||
-      String(id || '').includes('channel')
-    ))
-  );
   const readyToRespond = () => {
     if (inFlight.every(f => f.settled)) return true;
     const eligible = publicationRows();
     if (eligible.length === 0) return false;
+    const withinSoftDeadline = (Date.now() - resolutionStartedAt) < SOFT_DEADLINE_MS;
     const priority1Pending = inFlight.some(f => f.isPriority1 && !f.settled);
-    if (priority1Pending && priority1ReadyCount(eligible) < PRIORITY1_QUORUM) return false;
+    if (targetP1Quorum > 0 && priority1Pending && priority1ReadyCount(eligible) < targetP1Quorum) return false;
+    const inFlightSourceByKey = new Map(inFlight.map(f => [f.key, f.source]));
+    const getRowSource = (row) => row.source || row._source || row.sourceName || inFlightSourceByKey.get(row._cacheKey);
+    const hasHigherTierResolved = eligible.some(row => (SOURCE_PRIORITY[getRowSource(row)] || 99) <= 4);
+    const higherTierPending = inFlight.some(f => (SOURCE_PRIORITY[f.source] || 99) <= 4 && !f.settled);
+    if (!hasHigherTierResolved && higherTierPending && withinSoftDeadline) return false;
     return !isTvChannel || eligible.filter(isDirectRow).length >= TV_CHANNEL_QUORUM;
   };
   const shouldWait = !readyToRespond() && inFlight.length > 0;
   let timingWaitOutcome = 'no_wait';
 
   if (shouldWait) {
-    const remaining = remainingBudget();
+    let remaining = remainingBudget();
     if (remaining > 0) {
-      // Re-evaluate publication eligibility whenever a source settles. In
-      // particular, finished-but-hidden Priority-1 web rows must not cut off
-      // another provider's pending playable result.
+      // Re-evaluate publication eligibility whenever a source settles or reports progress.
       const wait = observeUntil(readyToRespond);
       const waited = await settleBefore(wait.promise, remaining, null);
       wait.stop();
-      timingWaitOutcome = waited === null ? 'hard_wait_expired' : 'wait_completed';
+      timingWaitOutcome = (waited === null && !readyToRespond())
+        ? 'hard_wait_expired'
+        : 'wait_completed';
     } else timingWaitOutcome = 'budget_exhausted';
+    streams.length = 0;
     for (const f of inFlight) {
-      // Snapshot newly settled resolutions without duplicating
-      if (f.settled && Array.isArray(f.value)) {
-        for (const st of f.value) {
-          if (!streams.includes(st)) {
-            streams.push(st);
-          }
-        }
-      }
+      if (f.settled && Array.isArray(f.value)) streams.push(...f.value);
     }
     lateCount = inFlight.filter(f => !f.settled).length;
   } else if (lateCount > 0) {
@@ -1604,31 +2065,6 @@ async function handleStream(type, id, config) {
     streams.push(...playableStreams);
   }
 
-  // Collapse duplicate streams that arise when several sources of one match
-  // resolve to the same underlying clip (e.g. LiveTV's "Other Videos" siblings
-  // are re-listed by every clip page). Keyed on the playable identity so real
-  // multi-part streams are preserved.
-  if (streams.length > 1) {
-    const seenStreamKeys = new Set();
-    const dedupedStreams = streams.filter((s) => {
-      const key = s.ytId ? 'yt:' + s.ytId : (s.url ? 'url:' + s.url : (s.externalUrl ? 'ext:' + s.externalUrl : null));
-      if (!key) return true;
-      if (seenStreamKeys.has(key)) return false;
-      seenStreamKeys.add(key);
-      return true;
-    });
-    if (dedupedStreams.length !== streams.length) {
-      console.log(`[streams.js] Dropped ${streams.length - dedupedStreams.length} duplicate stream(s) for ${matchId}`);
-      streams.length = 0;
-      streams.push(...dedupedStreams);
-    }
-  }
-
-  // --- Inject relevant 24/7 channels based on category ---
-
-  // Standardize Stream Labels
-  const icon = STREAM_SPORT_ICONS[match.category] || '📡';
-
   // ─── Bandwidth policy: no relayed DASH, no DASH at all ────────────────
   // ClearKey DASH can only play through /api/dash, which pulls every segment
   // through this addon (≈3.74 GB per viewer-hour at 1080p, measured). Policy:
@@ -1642,6 +2078,35 @@ async function handleStream(type, id, config) {
     streams.push(...policyAllowed);
     console.log(`[streams.js] Dropped ${beforeDashPolicy - policyAllowed.length} DASH stream(s) by bandwidth policy for ${matchId}`);
   }
+
+  if (strictLanguageSet) {
+    const languageAllowed = streams.filter((s) => isLanguageEligible(s));
+    if (languageAllowed.length !== streams.length) {
+      const droppedCount = streams.length - languageAllowed.length;
+      streams.length = 0;
+      streams.push(...languageAllowed);
+      console.log(`[streams.js] Dropped ${droppedCount} stream(s) by language filter for ${matchId}`);
+    }
+  }
+
+  // Collapse duplicate streams that arise when several sources of one match
+  // resolve to the same underlying clip (e.g. LiveTV's "Other Videos" siblings
+  // are re-listed by every clip page). Keyed on the playable identity so real
+  // multi-part streams are preserved. Policy eligibility runs first so a blocked
+  // copy cannot suppress an eligible copy with the same playback identity.
+  if (streams.length > 1) {
+    const dedupedStreams = dedupeByPlaybackIdentity(streams, {
+      keepUnkeyed: true
+    });
+    if (dedupedStreams.length !== streams.length) {
+      console.log(`[streams.js] Dropped ${streams.length - dedupedStreams.length} duplicate stream(s) for ${matchId}`);
+      streams.length = 0;
+      streams.push(...dedupedStreams);
+    }
+  }
+
+  // Standardize Stream Labels
+  const icon = STREAM_SPORT_ICONS[match.category] || '📡';
 
   streams.forEach(s => {
     // Tag proxied manifest URLs with their resolve-cache key (see withResolveKey).
@@ -1680,11 +2145,10 @@ async function handleStream(type, id, config) {
     let providerName = NICE_NAMES[s._source] ||
       (s._source ? (s._source.charAt(0).toUpperCase() + s._source.slice(1)) : null) ||
       NICE_NAMES[Object.keys(NICE_NAMES).find(k => sTitleLower.includes(k))] ||
-      'Streamed.pk';
+      'Stream';
 
     if (s._source === 'vavoo' || sTitleLower.includes('vavoo')) providerName = 'Vavoo';
     else if (s._source === 'cdnlive' || sTitleLower.includes('cdnlive')) providerName = 'CDNLiveTV';
-    else if (s._source === 'watchfooty' || sTitleLower.includes('watchfooty')) providerName = 'WatchFooty';
     else if (s._source === 'daddylive' || sTitleLower.includes('daddylive')) providerName = 'DaddyLive';
     else if (s._source === 'timstreams' || sTitleLower.includes('timstreams')) providerName = 'TimStreams';
     else if (s._source === 'streamsports99' || sTitleLower.includes('streamsports99')) providerName = 'StreamSports99';
@@ -1696,6 +2160,7 @@ async function handleStream(type, id, config) {
     else if (s._source === 'livetv' || sTitleLower.includes('livetv')) providerName = 'LiveTV';
     else if (s._source === 'replayzone' || sTitleLower.includes('replayzone')) providerName = 'ReplayZone';
     else if (s._source === 'pitsport' || sTitleLower.includes('pitsport')) providerName = 'PitSport';
+    else if (s._source === 'sportsbite' || sTitleLower.includes('sportsbite')) providerName = 'SportsBite';
 
     let originalTitle = s.title || '';
     // The provider's explicit broadcaster is stronger evidence than the first
@@ -1715,8 +2180,8 @@ async function handleStream(type, id, config) {
       if (titleChannelMatch && titleChannelMatch[1]) {
         const inner = titleChannelMatch[1];
         // Skip resolution/bitrate placeholders and Auto/stream markers — they
-        // are quality tags, not channel names (e.g. Leaf's "(FHD)").
-        if (!/^(?:\d{3,4}p\d{0,2}|sd|hd|fhd|uhd|4k(?:\s+uhd)?|8k)$/i.test(inner) && inner !== 'Auto' && !inner.toLowerCase().startsWith('stream')) {
+        // are quality tags, not channel names (e.g. "(FHD)").
+        if (!/^(?:\d{3,4}p\d{0,2}|sd|hd|fhd|uhd|4k(?:\s+uhd)?|8k|live\s+event|event|live\s+stream|stream\s*\d*)$/i.test(inner) && inner !== 'Auto' && !inner.toLowerCase().startsWith('stream')) {
           channelName = inner;
         } else {
           // Some providers (ak47/fawanews) emit "[CHANNEL NAME] <match title> (HD)":
@@ -1740,36 +2205,15 @@ async function handleStream(type, id, config) {
       s.name = isWeb ? '🌐 Web Stream' : '⚡ Direct Stream';
     }
     
-    const isChannelCard = Boolean(match && (match.category === 'networks' || match.isChannel || match.date === '0' || String(match.id || '').includes('_ch_')));
-    if (isChannelCard && s.canonicalChannel) {
+    const isChannelCardTitle = Boolean(match && isChannelCard);
+    if (isChannelCardTitle && s.canonicalChannel) {
       channelName = s.canonicalChannel;
-    } else if (!channelName && isChannelCard) {
+    } else if (!channelName && isChannelCardTitle) {
       channelName = s.canonicalChannel || s.channelName || (match && match.title) || '';
     }
 
-    let countryInfo = null;
-    // 1. If stream already has group or explicit country metadata, detect country from it FIRST!
-    if (s.group && !/^(?:live tv|general|channels|networks|other|multi-region)$/i.test(String(s.group).trim())) {
-      countryInfo = detectChannelCountry(s.group);
-    }
-    if (!countryInfo && s.country) {
-      countryInfo = detectChannelCountry(s.country);
-    }
-    // 2. Fall back to stream's specific channelName if available
-    if (!countryInfo && s.channelName) {
-      countryInfo = detectChannelCountry(s.channelName);
-    }
-    // 3. Fall back to normalized channelName / card title
-    if (!countryInfo && channelName) {
-      channelName = channelName.trim();
-      countryInfo = detectChannelCountry(channelName);
-    }
-    if (!countryInfo) {
-      const fallbackChannel = s.canonicalChannel || s.channelName || (match && match.title) || '';
-      if (fallbackChannel) {
-        countryInfo = detectChannelCountry(fallbackChannel);
-      }
-    }
+    const rowLangCtx = getRowLanguageContext(s);
+    const countryInfo = rowLangCtx.countryInfo;
 
     if (countryInfo) {
       if (!s.language) s.language = countryInfo.language;
@@ -1780,7 +2224,7 @@ async function handleStream(type, id, config) {
 
     // Do not mislabel an event as its broadcaster. Retain the real fixture
     // text in the event card, not on every alternative playback row.
-    if (!isChannelCard && match?.title && channelName.toLowerCase() === match.title.trim().toLowerCase()) {
+    if (!isChannelCardTitle && match?.title && channelName.toLowerCase() === match.title.trim().toLowerCase()) {
       channelName = '';
     }
     if (channelName) {
@@ -1810,12 +2254,12 @@ async function handleStream(type, id, config) {
     }
 
     let partLabel = '';
-    const partMatch = originalTitle.match(/(?:^|[\s\[\]])(Part\s*\d+|[12]nd\s*Half|[12]st\s*Half|Full\s*Match|Full\s*Replay|Long\s*Highlights?|Highlights?|\d+:\d+)(?:[\s\]\()]|$)/i);
+    const partMatch = originalTitle.match(/(?:^|[\s\[\]|])(Part\s*\d+|[12]nd\s*Half|[12]st\s*Half|Full\s*Match|Full\s*Replay|Full\s*Game|Condensed\s*Game|Condensed|Long\s*Highlights?|Highlights?|\d+:\d+)(?:[\s\]\(\-–—|]|$)/i);
     if (partMatch) {
       partLabel = partMatch[1].trim();
     }
     if (channelName && (channelName.toLowerCase() === 'direct' || channelName.toLowerCase() === 'browser' || channelName.toLowerCase() === 'ok.ru' || channelName.toLowerCase() === partLabel.toLowerCase())) {
-      channelName = isChannelCard ? (s.canonicalChannel || (match && match.title) || '') : '';
+      channelName = isChannelCardTitle ? (s.canonicalChannel || (match && match.title) || '') : '';
     }
 
     let serverBadge = '';
@@ -1839,11 +2283,13 @@ async function handleStream(type, id, config) {
 
     const partDisplay = partLabel ? ` | 🎬 ${partLabel}` : '';
     const channelDisplay = channelName ? ` | 📺 ${channelName}${countryTag}${backupTag}${timeshiftTag}` : `${backupTag}${timeshiftTag}`;
-    s.title = `${icon} ${providerName}${serverBadge}${partDisplay}${channelDisplay}\n📺 Quality: ${quality}${bitrateText}${viewersText}${speedText}`;
+    const displayProviderName = providerName;
+    s.title = `${icon} ${displayProviderName}${serverBadge}${partDisplay}${channelDisplay}\n📺 Quality: ${quality}${bitrateText}${viewersText}${speedText}`;
     
     // Add behaviorHints to group streams and handle CORS for direct streams
     s.behaviorHints = s.behaviorHints || {};
-    s.behaviorHints.bingeGroup = `nuvio_sport_${matchId}`;
+    const isCondensedStream = Boolean(s.isCondensed || s._isCondensed || (s.title && /\bcondensed\b/i.test(s.title)));
+    s.behaviorHints.bingeGroup = isCondensedStream ? `nuvio_sport_${matchId}_condensed` : `nuvio_sport_${matchId}_full`;
     
     // Change only the published path, after withResolveKey has tagged provider
     // results. Cached provider URLs and recovery-key generation retain their form.
@@ -1857,19 +2303,23 @@ async function handleStream(type, id, config) {
         // bounded playback context for those player requests; arbitrary cookies,
         // authorization and custom token headers must not reach the addon URL.
         const request = {};
-        if (s._source === 'ak47live' || s._source === 'daddylive' || providerName === 'DaddyLive') {
+        if (s._source === 'ak47live' || s._source === 'daddylive' || providerName === 'DaddyLive' || s._source === 'roxiestreams' || providerName === 'RoxieStreams') {
           const headers = verificationHeaders(s);
           const userAgent = manifestUserAgent(headers['User-Agent']);
           if (userAgent) request['User-Agent'] = userAgent;
-          for (const name of ['Referer', 'Origin']) {
+          for (const name of ['Referer', 'Origin', 'Sec-Fetch-Site', 'Sec-Fetch-Mode', 'Sec-Fetch-Dest', 'Accept']) {
             const value = headers[name];
             if (typeof value !== 'string' || value.length > 2048 || /[\u0000-\u0020\u007f]/.test(value)) continue;
-            try {
-              const parsed = new URL(value);
-              if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) continue;
-              if (name === 'Origin' && parsed.origin !== value) continue;
+            if (name === 'Referer' || name === 'Origin') {
+              try {
+                const parsed = new URL(value);
+                if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) continue;
+                if (name === 'Origin' && parsed.origin !== value) continue;
+                request[name] = value;
+              } catch (_) {}
+            } else {
               request[name] = value;
-            } catch (_) {}
+            }
           }
         }
         if (Object.keys(request).length) s.behaviorHints.proxyHeaders = { request };
@@ -1878,8 +2328,6 @@ async function handleStream(type, id, config) {
         // Direct unproxied m3u8 stream needing player-level header injection
         let referer = '';
         if (providerName === 'DaddyLive') referer = 'https://thedaddy.li/';
-        else if (providerName === 'Streamed.pk') referer = 'https://embed.st/';
-        else if (providerName === 'WatchFooty') referer = (s.url && s.url.includes('.wfty.st')) ? 'https://sportsembed.su/' : 'https://watchfooty.st/';
         else if (providerName === 'CDNLiveTV') referer = 'https://cdnlivetv.tv/';
         else if (providerName === 'StreamSports99' || providerName === 'StreamSports') referer = 'https://streamsports99.fun/';
         else if (providerName === 'DamiTV') referer = 'https://damitv.st/';
@@ -1937,19 +2385,19 @@ async function handleStream(type, id, config) {
 
   // Ordering is: direct stream, then language rank, then rankScore.
   // Language rank is English (always first) -> the languages the user listed in
-  // config.languages, in order -> unknown -> other known languages. With no
-  // config that is exactly the old English -> unknown -> other ordering; see
-  // LanguagePriorityService for the ranking and the alias handling.
-  const languagePriorities = parseLanguagePriority(config);
+  // config.liveLanguages (or legacy config.languages), in order -> unknown ->
+  // other known languages. With no config that is exactly the old
+  // English -> unknown -> other ordering; see LanguagePriorityService.
+  streams.sort((a, b) => compareStreams(a, b, languagePriorities, explicitLanguagePreference));
 
-  streams.sort((a, b) => compareStreams(a, b, languagePriorities));
+
 
   // Pinned donation link: unshifted to index 0 so it appears at the top of every match
   const donationUrl = process.env.DONATION_URL || '/donate';
   if (streams.length > 0 && donationUrl && donationUrl !== 'disabled' && donationUrl !== 'false') {
     streams.unshift({
       name: '🧿 Support Us',
-      title: '❤️ Help keep servers & streams alive\nTap to open Donation Center (Ko-fi / Crypto)',
+      title: '❤️ Help keep servers & streams alive\nTap to open Donation Center (Buy Me a Coffee / Crypto)',
       externalUrl: donationUrl
     });
   }
@@ -2068,7 +2516,10 @@ module.exports = {
   // without requiring a live container / IoC / match-cache setup.
   deduplicateResolutions,
   applyParsedPlaylistQuality,
+  evaluatePlaylistLiveness,
+  parseMediaSequenceAndDuration,
   formatChannelStreamTitle,
+  isChannelFallbackSource,
   KNOWN_LIVE_SOURCES,
   KNOWN_REPLAY_SOURCES,
   KNOWN_FALLBACKS,

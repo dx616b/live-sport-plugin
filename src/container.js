@@ -1,5 +1,5 @@
 const ReplayZoneProvider = require('./providers/ReplayZoneProvider');
-const { createContainer, asClass, asValue, InjectionMode } = require('awilix');
+const { createContainer, asClass, asFunction, asValue, InjectionMode } = require('awilix');
 
 const CacheService = require('./services/CacheService');
 const CircuitBreakerService = require('./services/CircuitBreakerService');
@@ -9,12 +9,10 @@ const MatchAggregator = require('./services/MatchAggregator');
 const StreamScoringService = require('./services/StreamScoringService');
 const TimStreamsProvider = require('./providers/TimStreamsProvider');
 
-const WatchFootyProvider = require('./providers/WatchFootyProvider');
 const CdnLiveProvider = require('./providers/CdnLiveProvider');
 const StreamSports99Provider = require('./providers/StreamSports99Provider');
 const EmbedIndiaProvider = require('./providers/EmbedIndiaProvider');
 const EmbedStProvider = require('./providers/EmbedStProvider');
-const StreamedPkProvider = require('./providers/StreamedPkProvider');
 const DaddyLiveProvider = require('./providers/DaddyLiveProvider');
 const LiveTVProvider = require('./providers/LiveTVProvider');
 const DamiTvProvider = require('./providers/DamiTvProvider');
@@ -22,7 +20,6 @@ const DamiTvProvider = require('./providers/DamiTvProvider');
 const TeamLogoService = require('./services/TeamLogoService');
 const YamlProviderBuilder = require('./services/YamlProviderBuilder');
 const StreamResolveCache = require('./services/StreamResolveCache');
-const LiveOverlayService = require('./services/LiveOverlayService');
 const { resolverTransport } = require('./services/ResolverTransportRuntime');
 const { relations: timingRelations } = require('./services/TimingRuntime');
 const StreamedWasmPool = require('./services/StreamedWasmPool');
@@ -37,14 +34,18 @@ const HockeyReplaysProvider = require('./providers/HockeyReplaysProvider');
 const MlbLiveProvider = require('./providers/MlbLiveProvider');
 const VavooProvider = require('./providers/VavooProvider');
 const Ak47LiveProvider = require('./providers/Ak47LiveProvider');
-const LeafProvider = require('./providers/LeafProvider');
-const LeafRecapProvider = require('./providers/LeafRecapProvider');
 const ScoreZoneProvider = require('./providers/ScoreZoneProvider');
 const PitSportProvider = require('./providers/PitSportProvider');
+const SportsBiteProvider = require('./providers/SportsBiteProvider');
+const SportzXProvider = require('./providers/SportzXProvider');
+const RoxieStreamsProvider = require('./providers/RoxieStreamsProvider');
+const MovieBoxSportsProvider = require('./providers/MovieBoxSportsProvider');
+const MovieBoxTVProvider = require('./providers/MovieBoxTVProvider');
 const ProviderHealthService = require('./services/ProviderHealthService');
 const BroadcasterMatchService = require('./services/BroadcasterMatchService');
 const DashToHlsService = require('./services/DashToHlsService');
 const HlsQualityProbe = require('./services/HlsQualityProbe');
+const UsageStatsService = require('./services/UsageStatsService');
 
 const container = createContainer({
   injectionMode: InjectionMode.PROXY
@@ -65,10 +66,6 @@ container.register({
   matchAggregator: asClass(MatchAggregator).singleton(),
   streamScorer: asClass(StreamScoringService).singleton(),
   streamResolveCache: asValue(new StreamResolveCache({ timingRelations, sharedResolver: resolverTransport })),
-  // Live ephemeral-source overlay (Leaf). asValue, not asClass: the instance
-  // takes constructor options and needs no injected dependencies, exactly like
-  // streamResolveCache above.
-  liveOverlayService: asValue(new LiveOverlayService()),
   streamedWasmPool: asValue(StreamedWasmPool),
   dashToHlsService: asClass(DashToHlsService).singleton(),
   providerHealthService: asClass(ProviderHealthService).singleton(),
@@ -76,7 +73,8 @@ container.register({
   broadcasterMatchService: asValue(new BroadcasterMatchService()),
   // Self-healing iframe-domain knowledge base (DaddyLive family). Singleton so
   // runtime discoveries accumulate for the process lifetime.
-  iframeDomainRegistry: asValue(new IframeDomainRegistry())
+  iframeDomainRegistry: asValue(new IframeDomainRegistry()),
+  usageStatsService: asFunction(() => new UsageStatsService()).singleton()
 });
 
 // Build dynamic YAML Providers
@@ -87,12 +85,10 @@ const yamlProviders = yamlBuilder.buildProviders(container, container.resolve('c
 container.register({
   timStreamsProvider: asClass(TimStreamsProvider).singleton(),
 
-  watchFootyProvider: asClass(WatchFootyProvider).singleton(),
   cdnLiveProvider: asClass(CdnLiveProvider).singleton(),
   streamSports99Provider: asClass(StreamSports99Provider).singleton(),
   embedIndiaProvider: asClass(EmbedIndiaProvider).singleton(),
   embedStProvider: asClass(EmbedStProvider).singleton(),
-  streamedPkProvider: asClass(StreamedPkProvider).singleton(),
   daddyLiveProvider: asClass(DaddyLiveProvider).singleton(),
   liveTvProvider: asClass(LiveTVProvider).singleton(),
   damiTvProvider: asClass(DamiTvProvider).singleton(),
@@ -106,10 +102,13 @@ container.register({
   mlbLiveProvider: asClass(MlbLiveProvider).singleton(),
   vavooProvider: asClass(VavooProvider).singleton(),
   ak47LiveProvider: asClass(Ak47LiveProvider).singleton(),
-  leafProvider: asClass(LeafProvider).singleton(),
-  leafRecapProvider: asClass(LeafRecapProvider).singleton(),
   scorezoneProvider: asClass(ScoreZoneProvider).singleton(),
   pitSportProvider: asClass(PitSportProvider).singleton(),
+  sportsBiteProvider: asClass(SportsBiteProvider).singleton(),
+  sportzxProvider: asClass(SportzXProvider).singleton(),
+  roxiestreamsProvider: asClass(RoxieStreamsProvider).singleton(),
+  movieboxSportsProvider: asClass(MovieBoxSportsProvider).singleton(),
+  movieboxTvProvider: asClass(MovieBoxTVProvider).singleton(),
   yamlProviders: asValue(yamlProviders)
 });
 

@@ -5,6 +5,7 @@
  * Do not edit logic here without re-verifying /watch + route responses.
  */
 const container = require('./container');
+const { sourceOfRck } = require('./services/ManifestDiag');
 
 // ─── Silent upstream-token re-mint ──────────────────────────────────
 // Proxied stream URLs embed a time-limited upstream token. When it expires the
@@ -45,8 +46,14 @@ function mergeRemintedUrl(heldUrl, freshUrl, rck = '') {
     const fresh = new URL(freshUrl);
     const provider = rck ? String(rck).split(':')[0]?.toLowerCase() : '';
 
+    // 0. Vavoo / Sunshine CDN: Token is embedded in the pathname (/sunshine/<token>/hls/index.m3u8).
+    // Entire fresh URL is the resolved playable endpoint.
+    if (provider === 'vavoo' || fresh.pathname.includes('/sunshine/') || held.pathname.includes('/sunshine/')) {
+      return freshUrl;
+    }
+
     // 1. DaddyLive: Query-token replacement mechanism (?s=...&e=..., ?token=..., etc.)
-    if (provider === 'daddylive' || fresh.searchParams.has('s') || fresh.searchParams.has('token') || held.pathname.includes('/hls/')) {
+    if ((provider === 'daddylive' || fresh.searchParams.has('s') || fresh.searchParams.has('token') || held.pathname.includes('/hls/')) && !held.pathname.includes('/sunshine/')) {
       const merged = new URL(heldUrl);
       for (const p of ['s', 'e', 'token', 't', 'auth', 'expires', 'exp', 'sig', 'signature', 'wmsAuthSign']) {
         if (fresh.searchParams.has(p)) merged.searchParams.set(p, fresh.searchParams.get(p));
@@ -82,8 +89,8 @@ function mergeRemintedUrl(heldUrl, freshUrl, rck = '') {
       return merged.toString();
     }
 
-    // 3. Streamed.pk / embed.st: Path-token replacement mechanism
-    if (provider === 'streamedpk' || provider === 'embedst' || fresh.pathname.includes('/rtmp/stream/')) {
+    // 3. embed.st: Path-token replacement mechanism
+    if (provider === 'embedst' || fresh.pathname.includes('/rtmp/stream/')) {
       const freshBase = fresh.pathname.replace(/\/playlist\.m3u8.*$/, '');
       const heldSuffix = held.pathname.includes('/rtmp/stream/')
         ? held.pathname.split(/\/rtmp\/stream\/[^/]+\/\d+\/?/)[1]
@@ -115,6 +122,11 @@ function getRemintCacheKey(rck, url) {
     const u = new URL(url);
     const provider = String(rck).split(':')[0]?.toLowerCase();
 
+    // 0. Vavoo / Sunshine: Stable key based on rck alone
+    if (provider === 'vavoo' || u.pathname.includes('/sunshine/')) {
+      return rck;
+    }
+
     // 1. WatchFooty/EmbedIndia: Stable key based on flavor (any NATO/custom flavor) and stream number
     if (provider === 'watchfooty' || provider === 'embedindia' || u.pathname.includes('/secure/')) {
       const wf = u.pathname.match(/\/secure\/[^/]+\/([^/]+)\/[^/]+\/([^/]+)\//i);
@@ -122,15 +134,15 @@ function getRemintCacheKey(rck, url) {
     }
 
     // 2. DaddyLive: Stable key based on channel key in path
-    if (provider === 'daddylive' || u.pathname.includes('/hls/')) {
+    if ((provider === 'daddylive' || u.pathname.includes('/hls/')) && !u.pathname.includes('/sunshine/')) {
       const dl = u.pathname.match(/\/hls\/([^/.]+)/i);
       if (dl) return `${rck}:${dl[1]}`;
       const bt = u.pathname.match(/^\/([^/]+)\//);
       if (bt) return `${rck}:${bt[1].toLowerCase()}`;
     }
 
-    // 3. Streamed.pk / embed.st: Stable key based on stream number
-    if (provider === 'streamedpk' || provider === 'embedst' || u.pathname.includes('/rtmp/stream/')) {
+    // 3. embed.st: Stable key based on stream number
+    if (provider === 'embedst' || u.pathname.includes('/rtmp/stream/')) {
       const spk = u.pathname.match(/\/rtmp\/stream\/[^/]+\/(\d+)\//i);
       if (spk) return `${rck}:${spk[1]}`;
     }
@@ -181,41 +193,58 @@ function rckCandidates(rck) {
   return out;
 }
 
+// A re-mint that succeeds but takes this long is logged, so slow ones can be
+// attributed to a source before they turn into timeouts (REMINT_TIMEOUT_MS).
+const REMINT_SLOW_LOG_MS = 4000;
+
 async function attemptRemint(rck, heldUrl = '') {
+  const startedAt = Date.now();
+  const fresh = await attemptRemintInner(rck, heldUrl, startedAt);
+  const elapsed = Date.now() - startedAt;
+  if (fresh && elapsed >= REMINT_SLOW_LOG_MS) {
+    console.warn(`[ManifestProxy] re-mint slow: source=${sourceOfRck(rck)} ms=${elapsed}`);
+  }
+  return fresh;
+}
+
+async function attemptRemintInner(rck, heldUrl, startedAt) {
   try {
     if (!rck || typeof rck !== 'string') return null;
-    const candidates = rckCandidates(rck);
-    if (candidates.length === 0) return null;
 
     // Read-only lookup (find by id, no mutation, no sort): the defensive
     // clone inside getMatches() is unnecessary churn on this hot path.
     const _cs = container.resolve('cacheService');
-    const matches = _cs.getMatchesReadOnly ? _cs.getMatchesReadOnly() : _cs.getMatches();
+    const matches = _cs.getMatchesReadOnly
+      ? _cs.getMatchesReadOnly()
+      : (_cs.getMatches ? _cs.getMatches() : []);
     let resolved = null;
+
+    const candidates = rckCandidates(rck);
+    if (candidates.length === 0) return null;
     for (const c of candidates) {
-      const match = matches.find(m => m && m.id === c.matchId);
-      if (!match) continue;
-      const src = (match.sources || []).find(s => {
-        if (!s) return false;
-        const sId = String(s.id);
+        const match = matches.find(m => m && m.id === c.matchId);
+        if (!match) continue;
+        const src = (match.sources || []).find(s => {
+          if (!s) return false;
+          const sId = String(s.id);
+          const cId = String(c.srcId);
+          if (sId === cId) return true;
+          if (cId.startsWith(sId + ':')) return true;
+          if (s.streamId && String(s.streamId) === cId) return true;
+          return false;
+        });
+        if (!src) continue;
+        let remintSrcCandidate = { ...src };
+        const sId = String(src.id);
         const cId = String(c.srcId);
-        if (sId === cId) return true;
-        if (cId.startsWith(sId + ':')) return true;
-        if (s.streamId && String(s.streamId) === cId) return true;
-        return false;
-      });
-      if (!src) continue;
-      let remintSrcCandidate = { ...src };
-      const sId = String(src.id);
-      const cId = String(c.srcId);
-      if (cId.startsWith(sId + ':')) {
-        const subParts = cId.slice(sId.length + 1).split(':');
-        if (subParts[0]) remintSrcCandidate.streamSource = subParts[0];
-        if (subParts[1]) remintSrcCandidate.streamId = subParts[1];
+        if (cId.startsWith(sId + ':')) {
+          const subParts = cId.slice(sId.length + 1).split(':');
+          if (subParts[0]) remintSrcCandidate.streamSource = subParts[0];
+          if (subParts[1]) remintSrcCandidate.streamId = subParts[1];
+        }
+        resolved = { match, src: remintSrcCandidate };
+        break;
       }
-      resolved = { match, src: remintSrcCandidate };
-      break;
-    }
     if (!resolved) return null;
 
     const { resolveSource } = require('./streams');
@@ -249,6 +278,11 @@ async function attemptRemint(rck, heldUrl = '') {
         const heldParsed = new URL(heldUrl);
         const heldPath = heldParsed.pathname;
 
+        // 0. Vavoo / Sunshine: Fresh URLs are direct Sunshine endpoints
+        if (provider === 'vavoo' || heldPath.includes('/sunshine/')) {
+          return freshUrls[0];
+        }
+
         // 1. WatchFooty/EmbedIndia: Match by flavor (any NATO/custom flavor) and stream number
         if (provider === 'watchfooty' || provider === 'embedindia' || heldPath.includes('/secure/')) {
           const wfMatch = heldPath.match(/\/secure\/[^/]+\/([^/]+)\/[^/]+\/([^/]+)\//i);
@@ -266,7 +300,7 @@ async function attemptRemint(rck, heldUrl = '') {
         }
 
         // 2. DaddyLive: Match by channel key
-        if (provider === 'daddylive' || heldPath.includes('/hls/')) {
+        if ((provider === 'daddylive' || heldPath.includes('/hls/')) && !heldPath.includes('/sunshine/')) {
           const dlMatch = heldPath.match(/\/hls\/([^/.]+)/i);
           if (dlMatch) {
             const channelKey = dlMatch[1];
@@ -281,8 +315,8 @@ async function attemptRemint(rck, heldUrl = '') {
           }
         }
 
-        // 3. Streamed.pk / embed.st: Match by stream number
-        if (provider === 'streamedpk' || provider === 'embedst' || heldPath.includes('/rtmp/stream/')) {
+        // 3. embed.st: Match by stream number
+        if (provider === 'embedst' || heldPath.includes('/rtmp/stream/')) {
           const spkMatch = heldPath.match(/\/rtmp\/stream\/[^/]+\/(\d+)\//i);
           if (spkMatch) {
             const streamNum = spkMatch[1];
@@ -317,7 +351,7 @@ async function attemptRemint(rck, heldUrl = '') {
 
     return freshUrls[0];
   } catch (e) {
-    console.warn('[ManifestProxy] re-mint failed:', e.message);
+    console.warn('[ManifestProxy] re-mint failed:', e.message, `source=${sourceOfRck(rck)} ms=${Date.now() - startedAt}`);
     return null;
   }
 }
